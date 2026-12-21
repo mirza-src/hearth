@@ -107,8 +107,8 @@ function createDecryptTransform(peerId: string) {
   });
 }
 
-ctx.onrtctransform = (event: RTCTransformEventLike) => {
-  const { transformer } = event;
+self.addEventListener('rtctransform', (rawEvent: Event) => {
+  const { transformer } = rawEvent as RTCTransformEventLike;
   const { operation, peerId, mediaType } = transformer.options;
   const transform =
     operation === 'encrypt'
@@ -117,7 +117,7 @@ ctx.onrtctransform = (event: RTCTransformEventLike) => {
   transformer.readable.pipeThrough(transform).pipeTo(transformer.writable).catch(() => {
     // Stream aborted on peer teardown.
   });
-};
+});
 
 ctx.onmessage = async (event: MessageEvent) => {
   const msg = event.data;

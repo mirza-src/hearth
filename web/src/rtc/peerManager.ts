@@ -415,6 +415,13 @@ export class PeerManager {
         const pc = this.ensurePC(mp);
         await pc.setRemoteDescription({ type: 'offer', sdp: body.sdp });
         await this.flushIce(mp, pc);
+        // Set all negotiated transceivers to sendrecv and attach both E2EE transforms BEFORE answering.
+        for (const t of pc.getTransceivers()) {
+          const kind: 'video' | 'audio' = t.receiver.track.kind === 'audio' ? 'audio' : 'video';
+          t.direction = 'sendrecv';
+          this.attachSenderTransform(mp, t.sender, kind);
+          this.attachReceiverTransform(mp, t.receiver, kind);
+        }
         await this.syncLocalTracks(mp);
         this.preferCodecOnTransceivers(pc);
 
@@ -501,14 +508,16 @@ export class PeerManager {
     const pc = new RTCPeerConnection(pcConfig);
     mp.pc = pc;
 
-    // Ensure both sides always negotiate sendrecv transceivers and attach decrypt
-    // transforms immediately BEFORE any SDP/RTP traffic can occur.
-    const videoTx = pc.addTransceiver('video', { direction: 'sendrecv' });
-    const audioTx = pc.addTransceiver('audio', { direction: 'sendrecv' });
-    this.attachSenderTransform(mp, videoTx.sender, 'video');
-    this.attachSenderTransform(mp, audioTx.sender, 'audio');
-    this.attachReceiverTransform(mp, videoTx.receiver, 'video');
-    this.attachReceiverTransform(mp, audioTx.receiver, 'audio');
+    // Only the initiator creates transceivers upfront; the responder adopts the
+    // offer's mid-associated transceivers inside handleRelay('sdp-offer').
+    if (mp.isInitiator) {
+      const videoTx = pc.addTransceiver('video', { direction: 'sendrecv' });
+      const audioTx = pc.addTransceiver('audio', { direction: 'sendrecv' });
+      this.attachSenderTransform(mp, videoTx.sender, 'video');
+      this.attachSenderTransform(mp, audioTx.sender, 'audio');
+      this.attachReceiverTransform(mp, videoTx.receiver, 'video');
+      this.attachReceiverTransform(mp, audioTx.receiver, 'audio');
+    }
 
     pc.onicecandidate = (ev) => {
       if (!ev.candidate) return;
@@ -527,6 +536,9 @@ export class PeerManager {
       if (!existing) {
         mp.stream.addTrack(ev.track);
       }
+      ev.track.onunmute = () => {
+        this.emit();
+      };
       ev.track.onended = () => {
         mp.stream.removeTrack(ev.track);
         this.emit();
@@ -607,7 +619,9 @@ export class PeerManager {
         kind === 'video'
           ? this.localStream.getVideoTracks()[0]
           : this.localStream.getAudioTracks()[0];
-      const transceiver = mp.pc.getTransceivers().find((t) => t.receiver.track.kind === kind);
+      const transceiver =
+        mp.pc.getTransceivers().find((t) => t.mid !== null && t.receiver.track.kind === kind) ??
+        mp.pc.getTransceivers().find((t) => t.receiver.track.kind === kind);
       if (!transceiver) continue;
       this.attachSenderTransform(mp, transceiver.sender, kind);
       if (track) {
@@ -686,7 +700,15 @@ export class PeerManager {
 
   private async renegotiate(mp: ManagedPeer): Promise<void> {
     if (!mp.pc || mp.pc.signalingState !== 'stable') return;
-    if (mp.isInitiator) {
+    const needsRenegotiation = mp.pc
+      .getTransceivers()
+      .some(
+        (t) =>
+          t.sender.track !== null &&
+          t.currentDirection !== 'sendrecv' &&
+          t.currentDirection !== 'sendonly',
+      );
+    if (needsRenegotiation) {
       await this.createAndSendOffer(mp, mp.pc);
     }
   }
