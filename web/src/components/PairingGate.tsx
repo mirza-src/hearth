@@ -110,7 +110,7 @@ export function PairingGate({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           code: code.trim(),
-          name: name.trim() || 'LanLens Device',
+          name: name.trim() || 'Hearth Device',
           publicKey: identity.publicJwk,
         }),
       });
@@ -128,7 +128,7 @@ export function PairingGate({
         setPendingDeviceId(dev.id);
       }
     } catch {
-      setError('Unable to reach local LanLens host.');
+      setError('Unable to reach local Hearth host.');
     } finally {
       setSubmitting(false);
     }
@@ -140,7 +140,7 @@ export function PairingGate({
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div className="brand">
             <span className="brand-dot" />
-            <span>LanLens</span>
+            <span>Hearth</span>
           </div>
           <span className="badge badge-green">TLS 1.3 · E2EE</span>
         </div>
@@ -176,7 +176,7 @@ export function PairingGate({
             <h1>Pair This Device</h1>
             <p className="muted" style={{ margin: 0 }}>
               Zero cloud, zero storage. All keys exist strictly in RAM until disconnected. Open
-              LanLens on your Host PC / TV to generate a single-use pairing code or QR.
+              Hearth on your Host PC / TV to generate a single-use pairing code or QR.
             </p>
             <div className="field">
               <label htmlFor="pair-code">Pairing Code</label>
@@ -245,7 +245,7 @@ function suggestDeviceName(): string {
   if (/Macintosh/i.test(ua)) return 'Mac';
   if (/Windows/i.test(ua)) return 'Windows PC';
   if (/Linux/i.test(ua)) return 'Linux Device';
-  return 'LanLens Device';
+  return 'Hearth Device';
 }
 
 function base64UrlDecode(s: string): Uint8Array {

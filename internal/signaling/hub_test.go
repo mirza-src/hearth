@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/mirza-src/lanlens/internal/auth"
+	"github.com/mirza-src/hearth/internal/auth"
 )
 
 func makePairedSession(t *testing.T, mgr *auth.Manager, role auth.Role, name, ip string) (string, string) {

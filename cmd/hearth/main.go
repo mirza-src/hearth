@@ -16,11 +16,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mirza-src/lanlens/internal/auth"
-	"github.com/mirza-src/lanlens/internal/certs"
-	"github.com/mirza-src/lanlens/internal/netinfo"
-	"github.com/mirza-src/lanlens/internal/server"
-	"github.com/mirza-src/lanlens/internal/signaling"
+	"github.com/mirza-src/hearth/internal/auth"
+	"github.com/mirza-src/hearth/internal/certs"
+	"github.com/mirza-src/hearth/internal/netinfo"
+	"github.com/mirza-src/hearth/internal/server"
+	"github.com/mirza-src/hearth/internal/signaling"
 )
 
 func main() {
@@ -86,7 +86,7 @@ func main() {
 	}
 
 	fmt.Println("============================================================")
-	fmt.Println("  LanLens — Zero-Cloud, Zero-Storage E2EE LAN Video & Wall")
+	fmt.Println("  Hearth — Zero-Cloud, Zero-Storage E2EE LAN Video & Wall")
 	fmt.Println("============================================================")
 	fmt.Printf("  Host TV / Admin : %s\n", hostURL)
 	fmt.Printf("  LAN Device URL  : %s\n", lanDisplay)
@@ -129,7 +129,7 @@ func defaultTLSDir() string {
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(cfg, "lanlens", "tls")
+	return filepath.Join(cfg, "hearth", "tls")
 }
 
 func launchTVKiosk(hostURL string) {

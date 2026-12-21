@@ -1,4 +1,4 @@
-module github.com/mirza-src/lanlens
+module github.com/mirza-src/hearth
 
 go 1.26
 

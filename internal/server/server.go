@@ -10,13 +10,13 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/mirza-src/lanlens/internal/auth"
-	"github.com/mirza-src/lanlens/internal/certs"
-	"github.com/mirza-src/lanlens/internal/netinfo"
-	"github.com/mirza-src/lanlens/internal/signaling"
+	"github.com/mirza-src/hearth/internal/auth"
+	"github.com/mirza-src/hearth/internal/certs"
+	"github.com/mirza-src/hearth/internal/netinfo"
+	"github.com/mirza-src/hearth/internal/signaling"
 )
 
-// Config configures the LanLens HTTPS/WSS server.
+// Config configures the Hearth HTTPS/WSS server.
 type Config struct {
 	Port       int
 	StrictE2EE bool
@@ -36,7 +36,7 @@ type Server struct {
 	web     fs.FS
 }
 
-// New constructs a configured LanLens HTTP server handler.
+// New constructs a configured Hearth HTTP server handler.
 func New(cfg Config) (*Server, error) {
 	if cfg.StartedAt.IsZero() {
 		cfg.StartedAt = time.Now().UTC()
@@ -64,7 +64,7 @@ func (s *Server) routes() {
 	// Public minimal endpoints (zero sensitive data exposed).
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("GET /ca.crt", s.handleCACert)
-	s.mux.HandleFunc("GET /lanlens-ca.mobileconfig", s.handleAppleProfile)
+	s.mux.HandleFunc("GET /hearth-ca.mobileconfig", s.handleAppleProfile)
 	s.mux.HandleFunc("POST /api/pair/request", s.handlePairRequest)
 	s.mux.HandleFunc("GET /api/pair/status", s.handlePairStatus)
 	s.mux.HandleFunc("POST /api/auth/challenge", s.handleAuthChallenge)
@@ -113,14 +113,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleCACert(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/x-x509-ca-cert")
-	w.Header().Set("Content-Disposition", `attachment; filename="lanlens-root-ca.crt"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="hearth-root-ca.crt"`)
 	_, _ = w.Write(s.cfg.Certs.CAPEM)
 }
 
 func (s *Server) handleAppleProfile(w http.ResponseWriter, _ *http.Request) {
 	profile := certs.AppleMobileConfig(s.cfg.Certs.CAPEM)
 	w.Header().Set("Content-Type", "application/x-apple-aspen-config")
-	w.Header().Set("Content-Disposition", `attachment; filename="lanlens-ca.mobileconfig"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="hearth-ca.mobileconfig"`)
 	_, _ = w.Write(profile)
 }
 

@@ -3,7 +3,7 @@ package signaling
 import (
 	"encoding/json"
 
-	"github.com/mirza-src/lanlens/internal/auth"
+	"github.com/mirza-src/hearth/internal/auth"
 )
 
 // PeerState describes a connected device's live presence and mode.

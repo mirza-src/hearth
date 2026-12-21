@@ -8,15 +8,15 @@ interface LaunchedServer {
   hostUrl: string;
 }
 
-async function startLanLens(): Promise<LaunchedServer> {
-  const binPath = path.resolve(process.cwd(), '../bin/lanlens');
+async function startHearth(): Promise<LaunchedServer> {
+  const binPath = path.resolve(process.cwd(), '../bin/hearth');
   const proc = spawn(binPath, ['--ephemeral-tls', '--bind', '127.0.0.1', '--port', '0'], {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
   const hostUrl = await new Promise<string>((resolve, reject) => {
     let out = '';
-    const timer = setTimeout(() => reject(new Error(`Timed out waiting for LanLens banner:\n${out}`)), 8000);
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for Hearth banner:\n${out}`)), 8000);
     proc.stdout?.on('data', (chunk) => {
       out += String(chunk);
       const match = out.match(/Host TV \/ Admin\s*:\s*(https:\/\/127\.0\.0\.1:\d+\/#host=[0-9a-f]+)/);
@@ -30,7 +30,7 @@ async function startLanLens(): Promise<LaunchedServer> {
     });
     proc.on('exit', (code) => {
       clearTimeout(timer);
-      reject(new Error(`LanLens exited early (${code}):\n${out}`));
+      reject(new Error(`Hearth exited early (${code}):\n${out}`));
     });
   });
 
@@ -67,7 +67,7 @@ async function assertZeroStorage(page: Page): Promise<void> {
 test('zero-cloud, zero-storage, access control, live E2EE stream, and panic kill-all', async ({
   browser,
 }) => {
-  const server = await startLanLens();
+  const server = await startHearth();
   const externalHits: string[] = [];
 
   try {
@@ -148,7 +148,7 @@ test('zero-cloud, zero-storage, access control, live E2EE stream, and panic kill
         async () => {
           return await hostPage.evaluate(() => {
             const v = document.querySelector('[data-testid="wall-video-Kitchen Cam"]') as HTMLVideoElement | null;
-            const statsFn = (window as any).__LANLENS_STATS__;
+            const statsFn = (window as any).__HEARTH_STATS__;
             const st = statsFn ? statsFn() : null;
             const peer = st?.peers?.find((p: any) => p.name === 'Kitchen Cam');
             return {
@@ -176,7 +176,7 @@ test('zero-cloud, zero-storage, access control, live E2EE stream, and panic kill
           const [hostStats, camStats] = await Promise.all([
             hostPage.evaluate(() => {
               const v = document.querySelector('[data-testid="wall-video-Kitchen Cam"]') as HTMLVideoElement | null;
-              const st = (window as any).__LANLENS_STATS__();
+              const st = (window as any).__HEARTH_STATS__();
               const p = st.peers.find((x: any) => x.name === 'Kitchen Cam');
               return {
                 videoWidth: v?.videoWidth ?? 0,
@@ -187,7 +187,7 @@ test('zero-cloud, zero-storage, access control, live E2EE stream, and panic kill
               };
             }),
             camPage.evaluate(() => {
-              const st = (window as any).__LANLENS_STATS__();
+              const st = (window as any).__HEARTH_STATS__();
               const p = st.peers[0];
               return {
                 encryptedFrames: p?.encryptedFrames ?? 0,

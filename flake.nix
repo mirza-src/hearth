@@ -1,5 +1,5 @@
 {
-  description = "LanLens — Zero-cloud, zero-storage E2EE local-network video call and camera mirror wall";
+  description = "Hearth — Zero-cloud, zero-storage E2EE local-network video call and camera mirror wall";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

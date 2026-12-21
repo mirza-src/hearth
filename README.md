@@ -1,8 +1,8 @@
-# LanLens
+# Hearth
 
 **Zero-cloud, zero-storage, end-to-end encrypted local-network video calling and multi-camera home-mirror wall.**
 
-LanLens runs as a single self-contained Go binary with an embedded React/TypeScript PWA. Your PC connected to your TV acts as the loopback-only host and HDMI GPU-accelerated viewing wall, while phones, tablets, laptops, desktops, and Google TVs connect directly over your local LAN with zero internet access, zero telemetry, zero external STUN/TURN servers, and zero disk storage of calls, media, or sessions.
+Hearth runs as a single self-contained Go binary with an embedded React/TypeScript PWA. Your PC connected to your TV acts as the loopback-only host and HDMI GPU-accelerated viewing wall, while phones, tablets, laptops, desktops, and Google TVs connect directly over your local LAN with zero internet access, zero telemetry, zero external STUN/TURN servers, and zero disk storage of calls, media, or sessions.
 
 ---
 
@@ -17,9 +17,9 @@ LanLens runs as a single self-contained Go binary with an embedded React/TypeScr
 
 ---
 
-## Why LanLens? (Open-Source Audit)
+## Why Hearth? (Open-Source Audit)
 
-Before building LanLens, existing open-source tools were evaluated against every requirement (100% local LAN / zero external data, bidirectional video calls + multi-camera TV wall, cross-platform including Google TV, strongest multi-layer encryption + zero-trust pairing, zero storage, and local GPU/HDMI performance path):
+Before building Hearth, existing open-source tools were evaluated against every requirement (100% local LAN / zero external data, bidirectional video calls + multi-camera TV wall, cross-platform including Google TV, strongest multi-layer encryption + zero-trust pairing, zero storage, and local GPU/HDMI performance path):
 
 | Project | Strengths | Gaps vs. Requirements |
 | --- | --- | --- |
@@ -74,14 +74,14 @@ Layer 1: Transport & Browser Hardening
 # Install frontend deps (first time)
 make web-install
 
-# Build embedded single binary (bin/lanlens)
+# Build embedded single binary (bin/hearth)
 make build
 
 # Run the local server
-./bin/lanlens
+./bin/hearth
 ```
 
-On startup, LanLens prints:
+On startup, Hearth prints:
 - **Host TV / Admin URL**: `https://127.0.0.1:8443/#host=<token>` (fragment `#host=` is stripped immediately on load and never sent over HTTP)
 - **LAN Device URL**: `https://<your-lan-ip>:8443`
 - **mDNS URL**: `https://<hostname>.local:8443`
@@ -90,7 +90,7 @@ On startup, LanLens prints:
 ### Host PC → TV HDMI GPU-Accelerated Kiosk Mode
 ```bash
 # Launch server and automatically open fullscreen GPU-accelerated kiosk window
-./bin/lanlens --open-tv
+./bin/hearth --open-tv
 
 # Or launch the browser manually using the helper script
 ./scripts/launch-tv.sh "https://127.0.0.1:8443/#host=<token>"
@@ -101,7 +101,7 @@ On startup, LanLens prints:
 | --- | --- | --- |
 | `--bind` | `0.0.0.0` | Interface address to bind the HTTPS/WSS server |
 | `--port` | `8443` | TCP port (`0` picks a free port) |
-| `--tls-dir` | `~/.config/lanlens/tls` | Stores **only** the local TLS Root CA & leaf cert (`0600` keys) so devices stay trusted across restarts |
+| `--tls-dir` | `~/.config/hearth/tls` | Stores **only** the local TLS Root CA & leaf cert (`0600` keys) so devices stay trusted across restarts |
 | `--ephemeral-tls` | `false` | Keep local TLS Root CA & leaf cert strictly in RAM (**zero disk writes**) |
 | `--advertise-ip` | auto-detect | Override detected private LAN IPv4/IPv6 address |
 | `--strict-e2ee` | `true` | Enforce AES-256-GCM frame-level E2EE |
@@ -113,16 +113,16 @@ On startup, LanLens prints:
 
 ## Trusting the Local HTTPS Root CA
 
-Modern browsers require HTTPS to grant camera/microphone permissions on non-localhost LAN URLs. LanLens serves its locally generated ECDSA P-384 Root CA at:
-- `https://<LAN-IP>:8443/lanlens-ca.mobileconfig` (iOS, iPadOS, macOS)
+Modern browsers require HTTPS to grant camera/microphone permissions on non-localhost LAN URLs. Hearth serves its locally generated ECDSA P-384 Root CA at:
+- `https://<LAN-IP>:8443/hearth-ca.mobileconfig` (iOS, iPadOS, macOS)
 - `https://<LAN-IP>:8443/ca.crt` (Android, Google TV, Windows, Linux)
 
 Steps by platform:
-- **iOS / iPadOS**: Download `.mobileconfig` → **Settings → Profile Downloaded → Install** → **Settings → General → About → Certificate Trust Settings** → enable full trust for **LanLens Local Root CA**.
-- **Android / Google TV**: Download `lanlens-root-ca.crt` → **Settings → Security → Encryption & credentials → Install a certificate → CA certificate**.
+- **iOS / iPadOS**: Download `.mobileconfig` → **Settings → Profile Downloaded → Install** → **Settings → General → About → Certificate Trust Settings** → enable full trust for **Hearth Local Root CA**.
+- **Android / Google TV**: Download `hearth-root-ca.crt` → **Settings → Security → Encryption & credentials → Install a certificate → CA certificate**.
 - **macOS**: Install `.mobileconfig` (or Keychain Access → Always Trust).
-- **Windows**: `certutil -addstore Root lanlens-root-ca.crt`
-- **Linux (Debian/Ubuntu)**: Copy to `/usr/local/share/ca-certificates/lanlens.crt` and run `sudo update-ca-certificates`.
+- **Windows**: `certutil -addstore Root hearth-root-ca.crt`
+- **Linux (Debian/Ubuntu)**: Copy to `/usr/local/share/ca-certificates/hearth.crt` and run `sudo update-ca-certificates`.
 
 ---
 

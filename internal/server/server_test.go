@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/mirza-src/lanlens/internal/auth"
-	"github.com/mirza-src/lanlens/internal/certs"
-	"github.com/mirza-src/lanlens/internal/netinfo"
-	"github.com/mirza-src/lanlens/internal/signaling"
+	"github.com/mirza-src/hearth/internal/auth"
+	"github.com/mirza-src/hearth/internal/certs"
+	"github.com/mirza-src/hearth/internal/netinfo"
+	"github.com/mirza-src/hearth/internal/signaling"
 )
 
 func newTestServer(t *testing.T) (*httptest.Server, *auth.Manager, *certs.Bundle) {
@@ -127,7 +127,7 @@ func TestHostAdminAuthAndWSRejection(t *testing.T) {
 	}
 
 	// CA cert and Apple mobileconfig endpoints work.
-	for _, p := range []string{"/ca.crt", "/lanlens-ca.mobileconfig"} {
+	for _, p := range []string{"/ca.crt", "/hearth-ca.mobileconfig"} {
 		r, err := client.Get(ts.URL + p)
 		if err != nil {
 			t.Fatalf("GET %s: %v", p, err)

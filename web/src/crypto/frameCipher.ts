@@ -1,7 +1,7 @@
 import { toArrayBuffer } from './identity';
 
 // Wire format trailer: [MAGIC, keyId, headerLen, MAGIC]
-export const FRAME_MAGIC = 0x4c; // 'L' for LanLens
+export const FRAME_MAGIC = 0x48; // 'H' for Hearth
 export const IV_LENGTH = 12;
 export const TRAILER_LENGTH = 4;
 

@@ -293,12 +293,12 @@ export function HostAdminDrawer({
                 <div className="qr-box">
                   <div dangerouslySetInnerHTML={{ __html: caQrSvg }} />
                   <span style={{ fontSize: '0.76rem', fontWeight: 700 }}>
-                    Scan to download lanlens-root-ca.crt
+                    Scan to download hearth-root-ca.crt
                   </span>
                 </div>
               )}
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <a href="/lanlens-ca.mobileconfig" download>
+                <a href="/hearth-ca.mobileconfig" download>
                   <button style={{ fontSize: '0.8rem' }}>iOS .mobileconfig</button>
                 </a>
                 <a href="/ca.crt" download>

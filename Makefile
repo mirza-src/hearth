@@ -1,6 +1,6 @@
 .PHONY: web-install web-build build test e2e run tv clean
 
-BIN := bin/lanlens
+BIN := bin/hearth
 DIST_SRC := web/dist
 DIST_DST := internal/server/dist
 
@@ -15,7 +15,7 @@ web-build:
 
 build: web-build
 	mkdir -p bin
-	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(BIN) ./cmd/lanlens
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(BIN) ./cmd/hearth
 
 test:
 	go test -race -v ./...

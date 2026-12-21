@@ -1,6 +1,6 @@
 {
-  "name": "LanLens",
-  "short_name": "LanLens",
+  "name": "Hearth",
+  "short_name": "Hearth",
   "description": "Zero-cloud, zero-storage E2EE local-network video calling and camera mirror wall.",
   "start_url": "/",
   "display": "fullscreen",

@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/mirza-src/lanlens/internal/auth"
+	"github.com/mirza-src/hearth/internal/auth"
 )
 
 const (

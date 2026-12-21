@@ -308,7 +308,7 @@ func (m *Manager) RequestPair(codeOrToken, deviceName, remoteIP string, jwk RawE
 
 	name := truncate(strings.TrimSpace(deviceName), 48)
 	if name == "" {
-		name = "LanLens Device"
+		name = "Hearth Device"
 	}
 
 	now := m.nowFn().UTC()

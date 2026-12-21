@@ -102,38 +102,38 @@ export async function deriveDirectionalKeys(
   const sendRaw = await hkdfBits(
     sharedBits,
     sessionSalt,
-    `lanlens-e2ee-v1|${localDeviceId}->${remoteDeviceId}|key`,
+    `hearth-e2ee-v1|${localDeviceId}->${remoteDeviceId}|key`,
     256,
   );
   const sendSalt = await hkdfBits(
     sharedBits,
     sessionSalt,
-    `lanlens-e2ee-v1|${localDeviceId}->${remoteDeviceId}|ivsalt`,
+    `hearth-e2ee-v1|${localDeviceId}->${remoteDeviceId}|ivsalt`,
     32,
   );
   const sendChainKey = await hkdfBits(
     sharedBits,
     sessionSalt,
-    `lanlens-e2ee-v1|${localDeviceId}->${remoteDeviceId}|chain`,
+    `hearth-e2ee-v1|${localDeviceId}->${remoteDeviceId}|chain`,
     256,
   );
 
   const recvRaw = await hkdfBits(
     sharedBits,
     sessionSalt,
-    `lanlens-e2ee-v1|${remoteDeviceId}->${localDeviceId}|key`,
+    `hearth-e2ee-v1|${remoteDeviceId}->${localDeviceId}|key`,
     256,
   );
   const recvSalt = await hkdfBits(
     sharedBits,
     sessionSalt,
-    `lanlens-e2ee-v1|${remoteDeviceId}->${localDeviceId}|ivsalt`,
+    `hearth-e2ee-v1|${remoteDeviceId}->${localDeviceId}|ivsalt`,
     32,
   );
   const recvChainKey = await hkdfBits(
     sharedBits,
     sessionSalt,
-    `lanlens-e2ee-v1|${remoteDeviceId}->${localDeviceId}|chain`,
+    `hearth-e2ee-v1|${remoteDeviceId}->${localDeviceId}|chain`,
     256,
   );
 
@@ -142,7 +142,7 @@ export async function deriveDirectionalKeys(
   const sasBytes = await hkdfBits(
     sharedBits,
     sessionSalt,
-    `lanlens-e2ee-v1|sas|${a}|${b}`,
+    `hearth-e2ee-v1|sas|${a}|${b}`,
     64,
   );
   const sas = [
@@ -176,8 +176,8 @@ export async function deriveDirectionalKeys(
  */
 export async function ratchetStep(chainKey: Uint8Array, nextKeyId: number): Promise<RatchetStep> {
   const zeroSalt = new Uint8Array(32);
-  const raw = await hkdfBits(chainKey, zeroSalt, `lanlens-ratchet|${nextKeyId}|media`, 256);
-  const nextChainKey = await hkdfBits(chainKey, zeroSalt, `lanlens-ratchet|${nextKeyId}|chain`, 256);
+  const raw = await hkdfBits(chainKey, zeroSalt, `hearth-ratchet|${nextKeyId}|media`, 256);
+  const nextChainKey = await hkdfBits(chainKey, zeroSalt, `hearth-ratchet|${nextKeyId}|chain`, 256);
   return {
     nextChainKey,
     mediaKey: await importAES256GCM(raw),

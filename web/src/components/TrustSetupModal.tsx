@@ -14,7 +14,7 @@ export function TrustSetupModal({ caFingerprint, onClose }: Props) {
           </button>
         </div>
         <p className="muted" style={{ margin: 0 }}>
-          LanLens uses a strictly local ECDSA P-384 Root CA (never sent to the internet) so browsers
+          Hearth uses a strictly local ECDSA P-384 Root CA (never sent to the internet) so browsers
           on your LAN can allow camera/mic access over TLS 1.3.
         </p>
         {caFingerprint && (
@@ -28,7 +28,7 @@ export function TrustSetupModal({ caFingerprint, onClose }: Props) {
           </div>
         )}
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-          <a href="/lanlens-ca.mobileconfig" download>
+          <a href="/hearth-ca.mobileconfig" download>
             <button className="btn-primary">Download Apple Profile (.mobileconfig)</button>
           </a>
           <a href="/ca.crt" download>
@@ -39,14 +39,14 @@ export function TrustSetupModal({ caFingerprint, onClose }: Props) {
           <h3>iOS / iPadOS</h3>
           <span className="muted">
             1. Download the Apple profile above. 2. Open Settings → Profile Downloaded → Install. 3.
-            Settings → General → About → Certificate Trust Settings → enable full trust for LanLens
+            Settings → General → About → Certificate Trust Settings → enable full trust for Hearth
             Local Root CA.
           </span>
         </div>
         <div className="section-card">
           <h3>Android &amp; Google TV</h3>
           <span className="muted">
-            Download <code>lanlens-root-ca.crt</code> → Settings → Security → Encryption &amp;
+            Download <code>hearth-root-ca.crt</code> → Settings → Security → Encryption &amp;
             credentials → Install a certificate → CA certificate.
           </span>
         </div>
@@ -54,7 +54,7 @@ export function TrustSetupModal({ caFingerprint, onClose }: Props) {
           <h3>macOS / Windows / Linux</h3>
           <span className="muted">
             macOS: install <code>.mobileconfig</code> or Keychain Access → Always Trust. Windows:{' '}
-            <code>certutil -addstore Root lanlens-root-ca.crt</code>. Linux: copy to{' '}
+            <code>certutil -addstore Root hearth-root-ca.crt</code>. Linux: copy to{' '}
             <code>/usr/local/share/ca-certificates/</code> and run <code>update-ca-certificates</code>.
           </span>
         </div>

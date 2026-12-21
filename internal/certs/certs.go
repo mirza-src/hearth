@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	caCommonName     = "LanLens Local Root CA"
+	caCommonName     = "Hearth Local Root CA"
 	caValidity       = 10 * 365 * 24 * time.Hour
 	leafValidity     = 365 * 24 * time.Hour
 	leafRenewBefore  = 30 * 24 * time.Hour
@@ -128,7 +128,7 @@ func AppleMobileConfig(caPEM []byte) []byte {
   <array>
     <dict>
       <key>PayloadCertificateFileName</key>
-      <string>lanlens-root-ca.cer</string>
+      <string>hearth-root-ca.cer</string>
       <key>PayloadContent</key>
       <data>
 `)
@@ -136,11 +136,11 @@ func AppleMobileConfig(caPEM []byte) []byte {
 	buf.WriteString(`
       </data>
       <key>PayloadDescription</key>
-      <string>Adds the local LanLens Root CA certificate for TLS 1.3 LAN connections.</string>
+      <string>Adds the local Hearth Root CA certificate for TLS 1.3 LAN connections.</string>
       <key>PayloadDisplayName</key>
-      <string>LanLens Local Root CA</string>
+      <string>Hearth Local Root CA</string>
       <key>PayloadIdentifier</key>
-      <string>local.lanlens.ca.`)
+      <string>local.hearth.ca.`)
 	buf.WriteString(shortID)
 	buf.WriteString(`</string>
       <key>PayloadType</key>
@@ -154,11 +154,11 @@ func AppleMobileConfig(caPEM []byte) []byte {
     </dict>
   </array>
   <key>PayloadDescription</key>
-  <string>Installs the local-only LanLens Root CA for zero-cloud encrypted LAN video calls and camera mirrors.</string>
+  <string>Installs the local-only Hearth Root CA for zero-cloud encrypted LAN video calls and camera mirrors.</string>
   <key>PayloadDisplayName</key>
-  <string>LanLens Local HTTPS Trust</string>
+  <string>Hearth Local HTTPS Trust</string>
   <key>PayloadIdentifier</key>
-  <string>local.lanlens.profile.`)
+  <string>local.hearth.profile.`)
 	buf.WriteString(shortID)
 	buf.WriteString(`</string>
   <key>PayloadRemovalDisallowed</key>
@@ -278,7 +278,7 @@ func generateCA() (*x509.Certificate, *ecdsa.PrivateKey, []byte, error) {
 		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName:   caCommonName,
-			Organization: []string{"LanLens Local"},
+			Organization: []string{"Hearth Local"},
 		},
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              now.Add(caValidity),
@@ -318,7 +318,7 @@ func generateLeaf(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, dnsNames []
 		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName:   cn,
-			Organization: []string{"LanLens Local"},
+			Organization: []string{"Hearth Local"},
 		},
 		NotBefore:   now.Add(-5 * time.Minute),
 		NotAfter:    now.Add(leafValidity),

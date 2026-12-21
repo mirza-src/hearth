@@ -180,7 +180,7 @@ export function App() {
         teardownSession('This device was revoked by the Host PC. All keys wiped from RAM.');
       },
       onClose: () => {
-        teardownSession('Disconnected from local LanLens host.');
+        teardownSession('Disconnected from local Hearth host.');
       },
     });
 
@@ -211,7 +211,7 @@ export function App() {
 
   // Expose minimal read-only telemetry hook for automated E2E inspection (zero keys/secrets).
   useEffect(() => {
-    (window as unknown as Record<string, unknown>).__LANLENS_STATS__ = () => ({
+    (window as unknown as Record<string, unknown>).__HEARTH_STATS__ = () => ({
       role: selfInfo?.role ?? null,
       mode,
       peerCount: peers.length,
@@ -270,7 +270,7 @@ export function App() {
         <div className="topbar-group">
           <div className="brand">
             <span className="brand-dot" />
-            <span>LanLens</span>
+            <span>Hearth</span>
           </div>
           <span className="badge badge-green">AES-256-GCM E2EE</span>
           <span className="badge badge-cyan">{selfInfo.role.toUpperCase()}</span>
