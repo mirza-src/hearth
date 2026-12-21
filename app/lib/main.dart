@@ -1,122 +1,213 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
+import 'crypto/identity.dart';
+import 'net/models.dart';
+import 'net/signaling_client.dart';
+import 'rtc/peer_manager.dart';
+import 'ui/call_screen.dart';
+import 'ui/camera_node_screen.dart';
+import 'ui/connect_screen.dart';
+import 'ui/theme.dart';
+import 'ui/wall_screen.dart';
+
 void main() {
-  runApp(const MyApp());
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const HearthApp());
 }
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+class HearthApp extends StatelessWidget {
+  const HearthApp({super.key});
 
-  // This widget is the root of your application.
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Flutter Demo',
-      theme: ThemeData(
-        // This is the theme of your application.
-        //
-        // TRY THIS: Try running your application with "flutter run". You'll see
-        // the application has a purple toolbar. Then, without quitting the app,
-        // try changing the seedColor in the colorScheme below to Colors.green
-        // and then invoke "hot reload" (save your changes or press the "hot
-        // reload" button in a Flutter-supported IDE, or press "r" if you used
-        // the command line to start the app).
-        //
-        // Notice that the counter didn't reset back to zero; the application
-        // state is not lost during the reload. To reset the state, use hot
-        // restart instead.
-        //
-        // This works for code too, not just values: Most code changes can be
-        // tested with just a hot reload.
-        colorScheme: .fromSeed(seedColor: Colors.deepPurple),
-      ),
-      home: const MyHomePage(title: 'Flutter Demo Home Page'),
+      title: 'Hearth',
+      debugShowCheckedModeBanner: false,
+      theme: buildHearthTheme(),
+      home: const HearthRoot(),
     );
   }
 }
 
-class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key, required this.title});
-
-  // This widget is the home page of your application. It is stateful, meaning
-  // that it has a State object (defined below) that contains fields that affect
-  // how it looks.
-
-  // This class is the configuration for the state. It holds the values (in this
-  // case the title) provided by the parent (in this case the App widget) and
-  // used by the build method of the State. Fields in a Widget subclass are
-  // always marked "final".
-
-  final String title;
+class HearthRoot extends StatefulWidget {
+  const HearthRoot({super.key});
 
   @override
-  State<MyHomePage> createState() => _MyHomePageState();
+  State<HearthRoot> createState() => _HearthRootState();
 }
 
-class _MyHomePageState extends State<MyHomePage> {
-  int _counter = 0;
+class _HearthRootState extends State<HearthRoot> {
+  HearthIdentity? _identity;
+  ConnectedSession? _session;
+  SignalingClient? _signaling;
+  HearthPeerManager? _peerManager;
+  ViewMode _mode = ViewMode.wall;
+  String? _notice;
 
-  void _incrementCounter() {
-    setState(() {
-      // This call to setState tells the Flutter framework that something has
-      // changed in this State, which causes it to rerun the build method below
-      // so that the display can reflect the updated values. If we changed
-      // _counter without calling setState(), then the build method would not be
-      // called again, and so nothing would appear to happen.
-      _counter++;
+  @override
+  void initState() {
+    super.initState();
+    HearthIdentity.generate().then((id) {
+      if (mounted) setState(() => _identity = id);
     });
+  }
+
+  Future<void> _onConnected(ConnectedSession session) async {
+    final identity = _identity;
+    if (identity == null) return;
+
+    final sig = SignalingClient();
+    final pm = HearthPeerManager(
+      selfInfo: session.self,
+      identity: identity,
+      signaling: sig,
+      quality: kQualityProfiles[1],
+    );
+
+    final initialMode = session.self.role == DeviceRole.camera
+        ? ViewMode.camera
+        : (session.self.role == DeviceRole.caller ? ViewMode.call : ViewMode.wall);
+
+    setState(() {
+      _session = session;
+      _signaling = sig;
+      _peerManager = pm;
+      _mode = initialMode;
+      _notice = null;
+    });
+
+    try {
+      await sig.connect(
+        baseUri: session.baseUri,
+        pinnedCertDer: session.pinnedCertDer,
+        token: session.token,
+        callbacks: SignalingCallbacks(
+          onWelcome: (_, peers, _) {
+            for (final p in peers) {
+              unawaited(pm.addPeer(p));
+            }
+          },
+          onPeerJoined: (p) => unawaited(pm.addPeer(p)),
+          onPeerLeft: (id) => unawaited(pm.removePeer(id)),
+          onPeerUpdated: (p) => pm.updatePeer(p),
+          onRelay: (from, subtype, payload) => unawaited(pm.handleRelay(from, subtype, payload)),
+          onRevoked: () => _teardown('This device was revoked by the Host PC. Keys wiped from RAM.'),
+          onClose: (reason) => _teardown(reason),
+        ),
+      );
+    } catch (e) {
+      _teardown('Signaling connection failed: $e');
+    }
+  }
+
+  void _teardown([String? reason]) {
+    final session = _session;
+    final pm = _peerManager;
+    final sig = _signaling;
+    _session = null;
+    _peerManager = null;
+    _signaling = null;
+    if (session != null) {
+      unawaited(session.api.logout(session.token).whenComplete(session.api.close));
+    }
+    pm?.dispose();
+    sig?.close();
+    if (mounted) {
+      setState(() => _notice = reason);
+    }
+  }
+
+  @override
+  void dispose() {
+    _teardown();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    // This method is rerun every time setState is called, for instance as done
-    // by the _incrementCounter method above.
-    //
-    // The Flutter framework has been optimized to make rerunning build methods
-    // fast, so that you can just rebuild anything that needs updating rather
-    // than having to individually change instances of widgets.
+    final identity = _identity;
+    if (identity == null) {
+      return const Scaffold(
+        body: Center(child: Text('Generating RAM-only ECDSA P-256 identity…')),
+      );
+    }
+    final session = _session;
+    final pm = _peerManager;
+    if (session == null || pm == null) {
+      return ConnectScreen(
+        identity: identity,
+        notice: _notice,
+        onConnected: _onConnected,
+      );
+    }
+
+    final isCameraRole = session.self.role == DeviceRole.camera;
     return Scaffold(
       appBar: AppBar(
-        // TRY THIS: Try changing the color here to a specific color (to
-        // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar
-        // change color while the other colors stay the same.
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-        // Here we take the value from the MyHomePage object that was created by
-        // the App.build method, and use it to set our appbar title.
-        title: Text(widget.title),
-      ),
-      body: Center(
-        // Center is a layout widget. It takes a single child and positions it
-        // in the middle of the parent.
-        child: Column(
-          // Column is also a layout widget. It takes a list of children and
-          // arranges them vertically. By default, it sizes itself to fit its
-          // children horizontally, and tries to be as tall as its parent.
-          //
-          // Column has various properties to control how it sizes itself and
-          // how it positions its children. Here we use mainAxisAlignment to
-          // center the children vertically; the main axis here is the vertical
-          // axis because Columns are vertical (the cross axis would be
-          // horizontal).
-          //
-          // TRY THIS: Invoke "debug painting" (choose the "Toggle Debug Paint"
-          // action in the IDE, or press "p" in the console), to see the
-          // wireframe for each widget.
-          mainAxisAlignment: .center,
+        backgroundColor: HearthColors.surface,
+        elevation: 0,
+        title: Row(
           children: [
-            const Text('You have pushed the button this many times:'),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: Image.asset('assets/icon/hearth_icon.png', width: 26, height: 26),
+            ),
+            const SizedBox(width: 8),
+            const Text('Hearth', style: TextStyle(fontWeight: FontWeight.w800)),
+            const SizedBox(width: 8),
             Text(
-              '$_counter',
-              style: Theme.of(context).textTheme.headlineMedium,
+              session.self.role.wire.toUpperCase(),
+              style: const TextStyle(fontSize: 11, color: HearthColors.accent, fontWeight: FontWeight.w700),
             ),
           ],
         ),
+        actions: [
+          if (!isCameraRole) ...[
+            _navChip('TV Wall', ViewMode.wall),
+            _navChip('Call', ViewMode.call),
+            _navChip('Mirror', ViewMode.camera),
+          ],
+          TextButton(
+            onPressed: () => _teardown(),
+            child: const Text('Exit', style: TextStyle(color: HearthColors.muted)),
+          ),
+        ],
       ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _incrementCounter,
-        tooltip: 'Increment',
-        child: const Icon(Icons.add),
+      body: _buildBody(session, pm, isCameraRole),
+    );
+  }
+
+  Widget _navChip(String label, ViewMode target) {
+    final active = _mode == target;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      child: TextButton(
+        onPressed: () {
+          setState(() => _mode = target);
+          _signaling?.sendStatusUpdate(mode: target);
+        },
+        style: TextButton.styleFrom(
+          backgroundColor: active ? HearthColors.surface2 : Colors.transparent,
+          foregroundColor: active ? HearthColors.text : HearthColors.muted,
+        ),
+        child: Text(label),
       ),
     );
+  }
+
+  Widget _buildBody(ConnectedSession session, HearthPeerManager pm, bool isCameraRole) {
+    if (isCameraRole || _mode == ViewMode.camera) {
+      return CameraNodeScreen(
+        self: session.self,
+        peerManager: pm,
+        onDisconnect: () => _teardown(),
+      );
+    }
+    if (_mode == ViewMode.call) {
+      return CallScreen(peerManager: pm);
+    }
+    return WallScreen(peerManager: pm);
   }
 }
