@@ -140,6 +140,33 @@ Steps by platform:
 
 ---
 
+## Installable Native App (Flutter)
+
+In addition to the embedded zero-install web/PWA client, Hearth includes a native installable **Flutter** client in `app/` for **Android, Google TV (Leanback), iOS, Linux, macOS, and Windows**. It connects directly to your Hearth Go host over **certificate-pinned TLS 1.3** (explicit SHA-256 fingerprint confirmation in RAM — no manual OS Root CA install required on phones or TVs), authenticates with zero-trust ECDSA P-256 challenge-response, and encrypts media frames with native C++ AES-256-GCM `FrameCryptor` + ephemeral ECDH P-384 / HKDF-SHA-384.
+
+```bash
+# Enter the Nix dev shell (provides Flutter, Android SDK/NDK, GTK3, Go, Node)
+nix develop
+
+# Run Flutter static analysis & unit/widget tests
+make app-test
+
+# Build installable Android & Google TV APK
+make app-apk
+# Output: app/build/app/outputs/flutter-apk/app-release.apk
+
+# Sideload onto Android phone or Google TV via ADB
+adb install -r app/build/app/outputs/flutter-apk/app-release.apk
+
+# Build native Linux desktop app
+make app-linux
+# Output: app/build/linux/x64/release/bundle/hearth
+```
+
+> **iOS / macOS / Windows builds**: Run `cd app && flutter build ios --release` or `flutter build macos --release` on macOS (Xcode), and `flutter build windows --release` on Windows (Visual Studio C++ workload). Native permissions and entitlements (`NSCameraUsageDescription`, `NSMicrophoneUsageDescription`, `NSLocalNetworkUsageDescription`, macOS sandbox camera/mic/network-client) and the Hearth app icon/Google TV banner are already configured.
+
+---
+
 ## Testing & Verification
 
 ```bash

@@ -1,4 +1,4 @@
-.PHONY: web-install web-build build test e2e run tv clean
+.PHONY: web-install web-build build test e2e app-test app-apk app-linux run tv clean
 
 BIN := bin/hearth
 DIST_SRC := web/dist
@@ -24,6 +24,15 @@ test:
 e2e: build
 	cd web && npm run e2e
 
+app-test:
+	cd app && flutter analyze && flutter test
+
+app-apk:
+	cd app && flutter build apk --release
+
+app-linux:
+	cd app && flutter build linux --release
+
 run: build
 	./$(BIN)
 
@@ -31,6 +40,6 @@ tv: build
 	./$(BIN) --open-tv
 
 clean:
-	rm -rf bin web/dist web/test-results web/playwright-report
+	rm -rf bin web/dist web/test-results web/playwright-report app/build
 	rm -rf $(DIST_DST)/*
 	touch $(DIST_DST)/.gitkeep
