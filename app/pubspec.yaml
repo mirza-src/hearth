@@ -1,0 +1,24 @@
+name: hearth
+description: "Hearth — Zero-cloud, zero-storage E2EE local-network video call and camera mirror wall."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.11.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_webrtc: ^1.2.1
+  cryptography: ^2.7.0
+  wakelock_plus: ^1.2.11
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icon/hearth_icon.png

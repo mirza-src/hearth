@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Hearth
+Comment=Zero-cloud, zero-storage E2EE local-network video call and camera mirror wall
+Exec=hearth
+Icon=hearth
+Terminal=false
+Type=Application
+Categories=AudioVideo;VideoConference;Security;
+StartupNotify=true
