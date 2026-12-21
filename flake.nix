@@ -46,12 +46,21 @@
               pkg-config
               gtk3
               librsvg
+              libgbm
+              libdrm
+              libpulseaudio
             ];
 
             ANDROID_HOME = androidSdk;
             ANDROID_SDK_ROOT = androidSdk;
             JAVA_HOME = pkgs.jdk17.home;
             GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${androidSdk}/build-tools/36.0.0/aapt2";
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
+              pkgs.libgbm
+              pkgs.libdrm
+              pkgs.libpulseaudio
+            ];
+            NIX_LDFLAGS = "-rpath-link ${pkgs.lib.makeLibraryPath [ pkgs.libgbm pkgs.libdrm pkgs.libpulseaudio ]}";
           };
         }
       );
