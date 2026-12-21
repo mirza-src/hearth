@@ -1,0 +1,11 @@
+bin/
+result
+web/dist/
+web/node_modules/
+web/test-results/
+web/playwright-report/
+*.crt
+*.key
+*.pem
+internal/server/dist/*
+!internal/server/dist/.gitkeep
