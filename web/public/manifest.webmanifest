@@ -1,0 +1,17 @@
+{
+  "name": "LanLens",
+  "short_name": "LanLens",
+  "description": "Zero-cloud, zero-storage E2EE local-network video calling and camera mirror wall.",
+  "start_url": "/",
+  "display": "fullscreen",
+  "background_color": "#0b0f14",
+  "theme_color": "#0b0f14",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
