@@ -29,4 +29,5 @@ exec "$BROWSER" \
   --enable-features=VaapiVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxGL \
   --disable-features=MediaRouter \
   --disable-background-networking \
+  --webrtc-ip-handling-policy=default_public_and_private_interfaces \
   --no-first-run
