@@ -9,3 +9,6 @@ web/playwright-report/
 *.pem
 internal/server/dist/*
 !internal/server/dist/.gitkeep
+dist/
+.direnv/
+result-*
