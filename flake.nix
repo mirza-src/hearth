@@ -52,6 +52,50 @@
         });
     in
     {
+      packages = nixpkgs.lib.genAttrs systems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          version = self.shortRev or self.dirtyShortRev or "dev";
+
+          hearth-web = pkgs.buildNpmPackage {
+            pname = "hearth-web";
+            inherit version;
+            src = ./web;
+            npmDepsHash = "sha256-oOvaLFKv8DyBWv6gXdTQ8RIfvVzJ4SU1NRmLK2+dazs=";
+            npmFlags = [ "--ignore-scripts" ];
+            env.PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
+            installPhase = ''
+              runHook preInstall
+              cp -r dist $out
+              runHook postInstall
+            '';
+          };
+
+          hearth = pkgs.buildGoModule {
+            pname = "hearth";
+            inherit version;
+            src = ./.;
+            subPackages = [ "cmd/hearth" ];
+            vendorHash = "sha256-99HNwyCfdXwFOczWtV2CQccXyF1+gILC0f1rJZby3os=";
+            env.CGO_ENABLED = 0;
+            preBuild = ''
+              rm -rf internal/server/dist/*
+              cp -r ${hearth-web}/* internal/server/dist/
+            '';
+            ldflags = [
+              "-s"
+              "-w"
+            ];
+            meta.mainProgram = "hearth";
+          };
+        in
+        {
+          inherit hearth-web hearth;
+          default = hearth;
+        });
+
+      nixosModules.default = import ./nix/nixos.nix self;
+
       devShells = forAllSystems ({ pkgs, androidComposition, androidSdk, gradleOpts, linuxLibPath, nixLdFlags, ... }: {
         default = pkgs.mkShell {
           packages = with pkgs; [
