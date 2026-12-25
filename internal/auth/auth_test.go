@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"testing"
-	"time"
 )
 
 func generateTestKey(t *testing.T) (*ecdsa.PrivateKey, RawECDSAP256JWK) {
@@ -47,36 +46,43 @@ func signP1363(t *testing.T, priv *ecdsa.PrivateKey, nonceB64 string) string {
 	return base64.RawURLEncoding.EncodeToString(sig)
 }
 
-func TestFullPairingChallengeAndRevocation(t *testing.T) {
+func TestMeetingOpenAndApprovalFlows(t *testing.T) {
 	mgr, err := NewManager()
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	if !mgr.ValidateHostToken(mgr.HostToken()) {
-		t.Fatal("expected valid host token")
-	}
-	if mgr.ValidateHostToken("bad") {
-		t.Fatal("expected invalid host token")
-	}
-
-	inv, err := mgr.CreateInvite(RoleCamera, false, time.Minute)
+	_, hostJWK := generateTestKey(t)
+	mtg, summary, hostDev, hostSess, err := mgr.CreateMeeting("Standup", "Alice", AccessModeApproval, "192.168.1.10:5000", hostJWK)
 	if err != nil {
-		t.Fatalf("CreateInvite: %v", err)
+		t.Fatalf("CreateMeeting: %v", err)
+	}
+	if summary.ParticipantCount != 1 || hostDev.Role != RoleHost || hostDev.MeetingID != mtg.ID {
+		t.Fatalf("unexpected meeting/host state: %+v %+v", summary, hostDev)
+	}
+	if !mgr.ValidateMeetingHostToken(mtg.ID, mtg.HostToken) {
+		t.Fatal("expected valid meeting host token")
+	}
+	if mgr.ValidateMeetingHostToken(mtg.ID, "wrong-token") {
+		t.Fatal("expected invalid meeting host token")
+	}
+	if _, _, err := mgr.ValidateSession(hostSess, "192.168.1.10"); err != nil {
+		t.Fatalf("ValidateSession host: %v", err)
 	}
 
-	priv, jwk := generateTestKey(t)
-	dev, err := mgr.RequestPair(inv.Code, "Kitchen Cam", "192.168.1.42:55123", jwk)
+	// Join with wrong invite token must fail.
+	memberPriv, memberJWK := generateTestKey(t)
+	if _, _, err := mgr.JoinMeeting(mtg.ID, "Bob", "bad-invite", "192.168.1.42:55123", memberJWK); !errors.Is(err, ErrInvalidInvite) {
+		t.Fatalf("expected ErrInvalidInvite, got %v", err)
+	}
+
+	// Join approval meeting -> pending.
+	dev, mode, err := mgr.JoinMeeting(mtg.ID, "Bob", mtg.InviteToken, "192.168.1.42:55123", memberJWK)
 	if err != nil {
-		t.Fatalf("RequestPair: %v", err)
+		t.Fatalf("JoinMeeting: %v", err)
 	}
-	if dev.Status != StatusPending {
-		t.Fatalf("expected pending, got %s", dev.Status)
-	}
-
-	// Single-use invite must reject replay.
-	if _, err := mgr.RequestPair(inv.Code, "Replay Cam", "192.168.1.43", jwk); !errors.Is(err, ErrInvalidInvite) {
-		t.Fatalf("expected ErrInvalidInvite on replay, got %v", err)
+	if mode != AccessModeApproval || dev.Status != StatusPending || dev.Role != RoleMember {
+		t.Fatalf("unexpected join state: mode=%s dev=%+v", mode, dev)
 	}
 
 	// Pending device cannot request challenge yet.
@@ -84,8 +90,17 @@ func TestFullPairingChallengeAndRevocation(t *testing.T) {
 		t.Fatalf("expected ErrDeviceNotAllowed before approval, got %v", err)
 	}
 
+	// Status endpoint enforces IP binding.
+	if _, _, err := mgr.DeviceStatusForIP(mtg.ID, dev.ID, "192.168.1.99"); !errors.Is(err, ErrIPMismatch) {
+		t.Fatalf("expected ErrIPMismatch, got %v", err)
+	}
+	st, role, err := mgr.DeviceStatusForIP(mtg.ID, dev.ID, "192.168.1.42")
+	if err != nil || st != StatusPending || role != RoleMember {
+		t.Fatalf("unexpected status: %s %s %v", st, role, err)
+	}
+
 	// Approve device.
-	approved, err := mgr.ApproveDevice(dev.ID)
+	approved, err := mgr.ApproveDevice(mtg.ID, dev.ID)
 	if err != nil {
 		t.Fatalf("ApproveDevice: %v", err)
 	}
@@ -109,12 +124,12 @@ func TestFullPairingChallengeAndRevocation(t *testing.T) {
 		t.Fatalf("expected ErrInvalidSignature, got %v", err)
 	}
 
-	// Nonce was consumed on failed verify; issue fresh nonce and verify with real key.
+	// Fresh nonce + valid signature -> session token.
 	nonce2, err := mgr.IssueChallenge(dev.ID, "192.168.1.42")
 	if err != nil {
 		t.Fatalf("IssueChallenge #2: %v", err)
 	}
-	goodSig := signP1363(t, priv, nonce2)
+	goodSig := signP1363(t, memberPriv, nonce2)
 	_, token, err := mgr.VerifyChallenge(dev.ID, "192.168.1.42", nonce2, goodSig)
 	if err != nil {
 		t.Fatalf("VerifyChallenge: %v", err)
@@ -128,12 +143,24 @@ func TestFullPairingChallengeAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ValidateSession: %v", err)
 	}
-	if sess.Role != RoleCamera {
-		t.Fatalf("expected RoleCamera, got %s", sess.Role)
+	if sess.Role != RoleMember || sess.MeetingID != mtg.ID {
+		t.Fatalf("unexpected session: %+v", sess)
+	}
+
+	// Update meeting: switch to open and rotate invite.
+	oldInvite := mtg.InviteToken
+	newTitle := "Open Sync"
+	openMode := AccessModeOpen
+	updated, updSummary, err := mgr.UpdateMeeting(mtg.ID, &newTitle, &openMode, true)
+	if err != nil {
+		t.Fatalf("UpdateMeeting: %v", err)
+	}
+	if updSummary.Title != newTitle || updSummary.AccessMode != AccessModeOpen || updated.InviteToken == oldInvite {
+		t.Fatalf("unexpected updated meeting: %+v %+v", updated, updSummary)
 	}
 
 	// Revoke invalidates device and session.
-	if err := mgr.RevokeDevice(dev.ID); err != nil {
+	if err := mgr.RevokeDevice(mtg.ID, dev.ID); err != nil {
 		t.Fatalf("RevokeDevice: %v", err)
 	}
 	if _, _, err := mgr.ValidateSession(token, "192.168.1.42"); !errors.Is(err, ErrInvalidSession) {
@@ -141,42 +168,47 @@ func TestFullPairingChallengeAndRevocation(t *testing.T) {
 	}
 }
 
-func TestRateLimitingAndPanicRevokeAll(t *testing.T) {
+func TestOpenMeetingRateLimitAndEndMeeting(t *testing.T) {
 	mgr, err := NewManager()
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
-	_, jwk := generateTestKey(t)
+	_, hostJWK := generateTestKey(t)
+	mtg, _, _, _, err := mgr.CreateMeeting("Open Room", "Host", AccessModeOpen, "127.0.0.1", hostJWK)
+	if err != nil {
+		t.Fatalf("CreateMeeting: %v", err)
+	}
 
+	// Rate limit bad invite guesses.
+	_, botJWK := generateTestKey(t)
 	for i := 0; i < MaxFailedAttempts; i++ {
-		if _, err := mgr.RequestPair("WRONG-CODE", "Bot", "192.168.1.200", jwk); !errors.Is(err, ErrInvalidInvite) {
+		if _, _, err := mgr.JoinMeeting(mtg.ID, "Bot", "wrong-token", "192.168.1.200", botJWK); !errors.Is(err, ErrInvalidInvite) {
 			t.Fatalf("attempt %d: expected ErrInvalidInvite, got %v", i, err)
 		}
 	}
-	if _, err := mgr.RequestPair("WRONG-CODE", "Bot", "192.168.1.200", jwk); !errors.Is(err, ErrRateLimited) {
+	if _, _, err := mgr.JoinMeeting(mtg.ID, "Bot", "wrong-token", "192.168.1.200", botJWK); !errors.Is(err, ErrRateLimited) {
 		t.Fatalf("expected ErrRateLimited, got %v", err)
 	}
 
-	// Host session survives PanicRevokeAll while remote devices are wiped.
-	_, hostJWK := generateTestKey(t)
-	_, hostToken, err := mgr.CreateHostSession("127.0.0.1:4444", "Host PC", hostJWK)
+	// Open meeting auto-approves legitimate join (with or without inviteToken).
+	_, memberJWK := generateTestKey(t)
+	dev, mode, err := mgr.JoinMeeting(mtg.ID, "Guest", "", "192.168.1.50", memberJWK)
 	if err != nil {
-		t.Fatalf("CreateHostSession: %v", err)
+		t.Fatalf("JoinMeeting open: %v", err)
 	}
-	inv, err := mgr.CreateInvite(RoleCaller, true, time.Minute)
-	if err != nil {
-		t.Fatalf("CreateInvite: %v", err)
-	}
-	_, callerJWK := generateTestKey(t)
-	if _, err := mgr.RequestPair(inv.QRToken, "Phone", "192.168.1.10", callerJWK); err != nil {
-		t.Fatalf("RequestPair caller: %v", err)
+	if mode != AccessModeOpen || dev.Status != StatusApproved {
+		t.Fatalf("expected auto-approved in open meeting, got mode=%s status=%s", mode, dev.Status)
 	}
 
-	removed := mgr.PanicRevokeAll()
-	if removed != 1 {
-		t.Fatalf("expected 1 device removed, got %d", removed)
+	// EndMeeting wipes meeting and all its devices.
+	removed, err := mgr.EndMeeting(mtg.ID)
+	if err != nil {
+		t.Fatalf("EndMeeting: %v", err)
 	}
-	if _, _, err := mgr.ValidateSession(hostToken, "127.0.0.1"); err != nil {
-		t.Fatalf("expected host session to survive panic: %v", err)
+	if removed != 2 {
+		t.Fatalf("expected 2 devices removed (host + guest), got %d", removed)
+	}
+	if len(mgr.ListMeetings()) != 0 {
+		t.Fatal("expected 0 meetings after EndMeeting")
 	}
 }

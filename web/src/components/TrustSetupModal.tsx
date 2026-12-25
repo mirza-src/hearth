@@ -28,10 +28,10 @@ export function TrustSetupModal({ caFingerprint, onClose }: Props) {
           </div>
         )}
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-          <a href="/hearth-ca.mobileconfig" download>
+          <a href="./hearth-ca.mobileconfig" download>
             <button className="btn-primary">Download Apple Profile (.mobileconfig)</button>
           </a>
-          <a href="/ca.crt" download>
+          <a href="./ca.crt" download>
             <button>Download Root CA (.crt)</button>
           </a>
         </div>
@@ -46,15 +46,15 @@ export function TrustSetupModal({ caFingerprint, onClose }: Props) {
         <div className="section-card">
           <h3>Android &amp; Google TV</h3>
           <span className="muted">
-            Download <code>hearth-root-ca.crt</code> → Settings → Security → Encryption &amp;
-            credentials → Install a certificate → CA certificate.
+            Download <code>ca.crt</code> → Settings → Security → Encryption &amp; credentials →
+            Install a certificate → CA certificate.
           </span>
         </div>
         <div className="section-card">
           <h3>macOS / Windows / Linux</h3>
           <span className="muted">
             macOS: install <code>.mobileconfig</code> or Keychain Access → Always Trust. Windows:{' '}
-            <code>certutil -addstore Root hearth-root-ca.crt</code>. Linux: copy to{' '}
+            <code>certutil -addstore Root ca.crt</code>. Linux: copy to{' '}
             <code>/usr/local/share/ca-certificates/</code> and run <code>update-ca-certificates</code>.
           </span>
         </div>

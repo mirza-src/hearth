@@ -44,7 +44,6 @@ interface ManagedPeer {
   recvKeyId: number;
   e2eeReady: boolean;
   isInitiator: boolean;
-  intercomActive: boolean;
   ratchetTimer: number | null;
   telemetry: PeerTelemetry;
   pendingIce: RTCIceCandidateInit[];
@@ -58,16 +57,17 @@ const hasScriptTransform = typeof window !== 'undefined' && 'RTCRtpScriptTransfo
 
 export class PeerManager {
   private readonly selfId: string;
-  private readonly selfInfo: PeerInfo;
   private readonly identity: DeviceIdentity;
   private readonly signaling: SignalingClient;
+  private readonly iceServers: RTCIceServer[];
   private readonly worker: Worker;
   private readonly onChange: (peers: ActivePeerState[]) => void;
 
   private readonly managed = new Map<string, ManagedPeer>();
   private readonly pendingWorkerAcks = new Map<number, () => void>();
   private nextReqId = 1;
-  private localStream: MediaStream | null = null;
+  private localVideoTrack: MediaStreamTrack | null = null;
+  private localAudioTrack: MediaStreamTrack | null = null;
   private quality: QualityProfile;
   private codec: VideoCodecChoice = 'VP8';
   private statsTimer: number | null = null;
@@ -78,14 +78,18 @@ export class PeerManager {
     identity: DeviceIdentity;
     signaling: SignalingClient;
     quality: QualityProfile;
+    iceServers?: string[];
     onChange: (peers: ActivePeerState[]) => void;
   }) {
     this.selfId = opts.selfInfo.id;
-    this.selfInfo = opts.selfInfo;
     this.identity = opts.identity;
     this.signaling = opts.signaling;
     this.quality = opts.quality;
     this.onChange = opts.onChange;
+    this.iceServers = (opts.iceServers ?? [])
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((urls) => ({ urls }));
 
     this.worker = new Worker(new URL('../crypto/e2ee.worker.ts', import.meta.url), {
       type: 'module',
@@ -160,7 +164,6 @@ export class PeerManager {
         peer: mp.info,
         stream: hasTracks ? mp.stream : null,
         telemetry: { ...mp.telemetry },
-        intercomActive: mp.intercomActive,
       });
     }
     this.onChange(list);
@@ -186,7 +189,6 @@ export class PeerManager {
       recvKeyId: 0,
       e2eeReady: false,
       isInitiator: this.selfId < info.id,
-      intercomActive: false,
       ratchetTimer: null,
       telemetry: { ...DEFAULT_TELEMETRY },
       pendingIce: [],
@@ -226,17 +228,21 @@ export class PeerManager {
     this.emit();
   }
 
-  async setLocalStream(stream: MediaStream | null): Promise<void> {
-    this.localStream = stream;
+  async setVideoTrack(track: MediaStreamTrack | null): Promise<void> {
+    this.localVideoTrack = track;
     for (const mp of this.managed.values()) {
       if (!mp.pc || !mp.e2eeReady) continue;
-      if (this.shouldPublishTo(mp)) {
-        await this.syncLocalTracks(mp);
-        await this.renegotiate(mp);
-      } else {
-        await this.removeLocalTracks(mp);
-        await this.renegotiate(mp);
-      }
+      await this.syncTrackKind(mp, 'video', track);
+      await this.renegotiateIfNeeded(mp);
+    }
+  }
+
+  async setAudioTrack(track: MediaStreamTrack | null): Promise<void> {
+    this.localAudioTrack = track;
+    for (const mp of this.managed.values()) {
+      if (!mp.pc || !mp.e2eeReady) continue;
+      await this.syncTrackKind(mp, 'audio', track);
+      await this.renegotiateIfNeeded(mp);
     }
   }
 
@@ -250,33 +256,15 @@ export class PeerManager {
 
   setCodec(codec: VideoCodecChoice): void {
     this.codec = codec;
+    for (const mp of this.managed.values()) {
+      if (!mp.pc) continue;
+      this.preferCodecOnTransceivers(mp.pc);
+    }
   }
 
-  async setIntercom(peerId: string, active: boolean): Promise<void> {
-    const mp = this.managed.get(peerId);
-    if (!mp) return;
-    mp.intercomActive = active;
-    this.signaling.sendRelay(peerId, active ? 'intercom-request' : 'intercom-stop', {
-      at: Date.now(),
-    });
-    if (mp.pc && mp.e2eeReady) {
-      await this.syncLocalTracks(mp);
-      await this.renegotiate(mp);
-    }
-    this.emit();
-  }
-
-  private shouldPublishTo(mp: ManagedPeer): boolean {
-    if (!this.localStream) return false;
-    if (this.selfInfo.role === 'camera') {
-      // Camera mirrors publish to approved host, viewer, or caller nodes (never other cameras).
-      return mp.info.role !== 'camera';
-    }
-    if (this.selfInfo.role === 'caller') {
-      return mp.info.role !== 'camera' || mp.intercomActive;
-    }
-    // Host / Viewer only publish back to callers or when intercom is explicitly active.
-    return mp.info.role === 'caller' || mp.intercomActive;
+  // Unified meeting model: every participant publishes local media to all peers in the room.
+  private shouldPublishTo(_mp: ManagedPeer): boolean {
+    return Boolean(this.localVideoTrack || this.localAudioTrack);
   }
 
   private async initiateE2EE(mp: ManagedPeer): Promise<void> {
@@ -460,18 +448,6 @@ export class PeerManager {
         }
         break;
       }
-
-      case 'intercom-request': {
-        mp.intercomActive = true;
-        this.emit();
-        break;
-      }
-
-      case 'intercom-stop': {
-        mp.intercomActive = false;
-        this.emit();
-        break;
-      }
     }
   }
 
@@ -496,9 +472,8 @@ export class PeerManager {
   private ensurePC(mp: ManagedPeer): RTCPeerConnection {
     if (mp.pc) return mp.pc;
 
-    // ZERO external STUN/TURN servers — strictly local LAN ICE host candidates only.
     const pcConfig: RTCConfiguration & { encodedInsertableStreams?: boolean } = {
-      iceServers: [],
+      iceServers: this.iceServers,
       iceTransportPolicy: 'all',
     };
     if (!hasScriptTransform) {
@@ -607,43 +582,40 @@ export class PeerManager {
     }
   }
 
-  private async syncLocalTracks(mp: ManagedPeer): Promise<void> {
+  private async syncTrackKind(
+    mp: ManagedPeer,
+    kind: 'video' | 'audio',
+    track: MediaStreamTrack | null,
+  ): Promise<void> {
     if (!mp.pc) return;
-    if (!this.shouldPublishTo(mp) || !this.localStream) {
-      await this.removeLocalTracks(mp);
-      return;
-    }
-
-    for (const kind of ['video', 'audio'] as const) {
-      const track =
-        kind === 'video'
-          ? this.localStream.getVideoTracks()[0]
-          : this.localStream.getAudioTracks()[0];
-      const transceiver =
-        mp.pc.getTransceivers().find((t) => t.mid !== null && t.receiver.track.kind === kind) ??
-        mp.pc.getTransceivers().find((t) => t.receiver.track.kind === kind);
-      if (!transceiver) continue;
-      this.attachSenderTransform(mp, transceiver.sender, kind);
-      if (track) {
-        if (transceiver.sender.track !== track) {
-          await transceiver.sender.replaceTrack(track);
-        }
-        transceiver.direction = 'sendrecv';
-      } else {
-        await transceiver.sender.replaceTrack(null);
+    const transceiver =
+      mp.pc.getTransceivers().find((t) => t.mid !== null && t.receiver.track.kind === kind) ??
+      mp.pc.getTransceivers().find((t) => t.receiver.track.kind === kind);
+    if (!transceiver) return;
+    this.attachSenderTransform(mp, transceiver.sender, kind);
+    if (track) {
+      if (transceiver.sender.track !== track) {
+        await transceiver.sender.replaceTrack(track).catch(() => {});
       }
+      transceiver.direction = 'sendrecv';
+      if (kind === 'video') {
+        this.preferCodecOnTransceivers(mp.pc);
+        await this.applySenderBitrate(mp.pc);
+      }
+    } else if (transceiver.sender.track) {
+      await transceiver.sender.replaceTrack(null).catch(() => {});
     }
-    this.preferCodecOnTransceivers(mp.pc);
-    await this.applySenderBitrate(mp.pc);
   }
 
-  private async removeLocalTracks(mp: ManagedPeer): Promise<void> {
+  private async syncLocalTracks(mp: ManagedPeer): Promise<void> {
     if (!mp.pc) return;
-    for (const sender of mp.pc.getSenders()) {
-      if (sender.track) {
-        await sender.replaceTrack(null).catch(() => {});
-      }
+    if (!this.shouldPublishTo(mp)) {
+      await this.syncTrackKind(mp, 'video', null);
+      await this.syncTrackKind(mp, 'audio', null);
+      return;
     }
+    await this.syncTrackKind(mp, 'video', this.localVideoTrack);
+    await this.syncTrackKind(mp, 'audio', this.localAudioTrack);
   }
 
   private preferCodecOnTransceivers(pc: RTCPeerConnection): void {
@@ -698,7 +670,7 @@ export class PeerManager {
     this.signaling.sendRelay(mp.info.id, 'sdp-offer', { body, sig });
   }
 
-  private async renegotiate(mp: ManagedPeer): Promise<void> {
+  private async renegotiateIfNeeded(mp: ManagedPeer): Promise<void> {
     if (!mp.pc || mp.pc.signalingState !== 'stable') return;
     const needsRenegotiation = mp.pc
       .getTransceivers()

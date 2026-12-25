@@ -16,6 +16,17 @@
 	<string>6.0</string>
 	<key>CFBundleName</key>
 	<string>hearth</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>dev.hearth.hearth</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>hearth</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Hearth uses your camera for encrypted local-network video calls and home camera mirrors.</string>
 	<key>NSMicrophoneUsageDescription</key>

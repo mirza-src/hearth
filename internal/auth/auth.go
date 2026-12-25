@@ -9,53 +9,60 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"math/big"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Role defines a device's least-privilege permissions inside the LAN session.
+// Role defines a device's role inside a meeting.
 type Role string
 
 const (
 	RoleHost   Role = "host"
-	RoleViewer Role = "viewer"
-	RoleCamera Role = "camera"
-	RoleCaller Role = "caller"
+	RoleMember Role = "member"
 )
 
-// DeviceStatus represents the pairing approval state of a device.
+// AccessMode controls whether new participants enter immediately or wait for host approval.
+type AccessMode string
+
+const (
+	AccessModeOpen     AccessMode = "open"
+	AccessModeApproval AccessMode = "approval"
+)
+
+// DeviceStatus represents the admission state of a device inside a meeting.
 type DeviceStatus string
 
 const (
 	StatusPending  DeviceStatus = "pending"
 	StatusApproved DeviceStatus = "approved"
 	StatusRejected DeviceStatus = "rejected"
+	StatusRevoked  DeviceStatus = "revoked"
 )
 
 const (
-	DefaultInviteTTL    = 120 * time.Second
 	DefaultChallengeTTL = 30 * time.Second
 	MaxFailedAttempts   = 5
 	RateLimitWindow     = 5 * time.Minute
-	crockfordAlphabet   = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 )
 
 var (
-	ErrInvalidRole      = errors.New("invalid role")
-	ErrInvalidPublicKey = errors.New("invalid ECDSA P-256 public key")
-	ErrInvalidInvite    = errors.New("invalid or expired pairing code")
-	ErrRateLimited      = errors.New("too many failed attempts, try again later")
-	ErrDeviceNotFound   = errors.New("device not found")
-	ErrDeviceNotAllowed = errors.New("device is not approved")
-	ErrInvalidChallenge = errors.New("invalid or expired challenge")
-	ErrInvalidSignature = errors.New("invalid ECDSA signature")
-	ErrInvalidSession   = errors.New("invalid session")
-	ErrIPMismatch       = errors.New("client IP mismatch")
-	ErrForbidden        = errors.New("forbidden")
+	ErrInvalidRole       = errors.New("invalid role")
+	ErrInvalidAccessMode = errors.New("invalid access mode")
+	ErrInvalidPublicKey  = errors.New("invalid ECDSA P-256 public key")
+	ErrInvalidInvite     = errors.New("invalid invite token")
+	ErrRateLimited       = errors.New("too many failed attempts, try again later")
+	ErrMeetingNotFound   = errors.New("meeting not found")
+	ErrDeviceNotFound    = errors.New("device not found")
+	ErrDeviceNotAllowed  = errors.New("device is not approved")
+	ErrInvalidChallenge  = errors.New("invalid or expired challenge")
+	ErrInvalidSignature  = errors.New("invalid ECDSA signature")
+	ErrInvalidSession    = errors.New("invalid session")
+	ErrIPMismatch        = errors.New("client IP mismatch")
+	ErrForbidden         = errors.New("forbidden")
 )
 
 // SASEmojis provides 64 clear, distinguishable emojis for 4-symbol SAS fingerprints.
@@ -78,18 +85,29 @@ type RawECDSAP256JWK struct {
 	Y   string `json:"y"`
 }
 
-// Invite is a single-use short-lived pairing invitation issued by the Host PC.
-type Invite struct {
-	ID          string    `json:"id"`
-	Code        string    `json:"code"`
-	QRToken     string    `json:"qrToken"`
-	Role        Role      `json:"role"`
-	AutoApprove bool      `json:"autoApprove"`
-	ExpiresAt   time.Time `json:"expiresAt"`
-	used        bool
+// Meeting represents an active RAM-only video meeting room.
+type Meeting struct {
+	ID           string
+	Title        string
+	HostName     string
+	AccessMode   AccessMode
+	HostToken    string
+	InviteToken  string
+	CreatedAt    time.Time
+	HostDeviceID string
 }
 
-// Device represents a paired or pending device stored exclusively in RAM.
+// MeetingSummary is the public wire representation of a meeting.
+type MeetingSummary struct {
+	ID               string     `json:"id"`
+	Title            string     `json:"title"`
+	HostName         string     `json:"hostName"`
+	AccessMode       AccessMode `json:"accessMode"`
+	ParticipantCount int        `json:"participantCount"`
+	CreatedAt        string     `json:"createdAt"`
+}
+
+// Device represents a meeting participant device stored exclusively in RAM.
 type Device struct {
 	ID          string          `json:"id"`
 	Name        string          `json:"name"`
@@ -99,27 +117,29 @@ type Device struct {
 	PublicKey   RawECDSAP256JWK `json:"publicKey"`
 	Fingerprint string          `json:"fingerprint"`
 	SAS         []string        `json:"sas"`
+	MeetingID   string          `json:"meetingId"`
 	CreatedAt   time.Time       `json:"createdAt"`
 	ApprovedAt  time.Time       `json:"approvedAt,omitempty"`
 	pub         *ecdsa.PublicKey
 }
 
-// PublicDevice is the safe wire representation exposed to permitted peers.
+// PublicDevice is the safe wire representation exposed to peers in the same meeting.
 type PublicDevice struct {
 	ID          string          `json:"id"`
 	Name        string          `json:"name"`
 	Role        Role            `json:"role"`
 	Status      DeviceStatus    `json:"status"`
-	IP          string          `json:"ip,omitempty"`
-	PublicKey   RawECDSAP256JWK `json:"publicKey"`
 	Fingerprint string          `json:"fingerprint"`
 	SAS         []string        `json:"sas"`
+	PublicKey   RawECDSAP256JWK `json:"publicKey"`
+	MeetingID   string          `json:"meetingId"`
 }
 
-// Session binds a bearer token to a device ID and its exact source IP address.
+// Session binds a bearer token to a device ID, meeting ID, and exact source IP address.
 type Session struct {
 	Token     string
 	DeviceID  string
+	MeetingID string
 	Role      Role
 	IP        string
 	CreatedAt time.Time
@@ -137,11 +157,10 @@ type failBucket struct {
 	reset time.Time
 }
 
-// Manager holds all pairing, device, challenge, and session state strictly in RAM.
+// Manager holds all meeting, device, challenge, and session state strictly in RAM.
 type Manager struct {
 	mu         sync.RWMutex
-	hostToken  string
-	invites    map[string]*Invite
+	meetings   map[string]*Meeting
 	devices    map[string]*Device
 	challenges map[string]*challenge
 	sessions   map[string]*Session
@@ -151,13 +170,8 @@ type Manager struct {
 
 // NewManager initializes a fresh RAM-only zero-trust auth manager.
 func NewManager() (*Manager, error) {
-	hostToken, err := randomHex(32)
-	if err != nil {
-		return nil, fmt.Errorf("generate host token: %w", err)
-	}
 	return &Manager{
-		hostToken:  hostToken,
-		invites:    make(map[string]*Invite),
+		meetings:   make(map[string]*Meeting),
 		devices:    make(map[string]*Device),
 		challenges: make(map[string]*challenge),
 		sessions:   make(map[string]*Session),
@@ -166,55 +180,78 @@ func NewManager() (*Manager, error) {
 	}, nil
 }
 
-// HostToken returns the RAM-only admin secret printed at startup for loopback control.
-func (m *Manager) HostToken() string {
-	return m.hostToken
+// IsValidAccessMode reports whether mode is supported.
+func IsValidAccessMode(mode AccessMode) bool {
+	return mode == AccessModeOpen || mode == AccessModeApproval
 }
 
-// ValidateHostToken verifies the X-Host-Token header in constant time.
-func (m *Manager) ValidateHostToken(token string) bool {
-	if len(token) == 0 || len(token) != len(m.hostToken) {
-		return false
+// CreateMeeting creates a new RAM-only meeting, registers the host device, and issues
+// both a 256-bit hostToken (for meeting administration) and an initial session token.
+func (m *Manager) CreateMeeting(title, hostName string, accessMode AccessMode, remoteIP string, jwk RawECDSAP256JWK) (*Meeting, MeetingSummary, PublicDevice, string, error) {
+	if accessMode == "" {
+		accessMode = AccessModeOpen
 	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(m.hostToken)) == 1
-}
-
-// IsValidPairRole reports whether role can be assigned to a remote paired device.
-func IsValidPairRole(role Role) bool {
-	return role == RoleCamera || role == RoleCaller || role == RoleViewer
-}
-
-// CreateHostSession registers the local loopback Host TV/Admin browser identity.
-func (m *Manager) CreateHostSession(remoteIP string, name string, jwk RawECDSAP256JWK) (*PublicDevice, string, error) {
-	if !isLoopbackIP(remoteIP) {
-		return nil, "", ErrForbidden
+	if !IsValidAccessMode(accessMode) {
+		return nil, MeetingSummary{}, PublicDevice{}, "", ErrInvalidAccessMode
 	}
 	pub, fp, sas, err := parseAndFingerprintJWK(jwk)
 	if err != nil {
-		return nil, "", err
+		return nil, MeetingSummary{}, PublicDevice{}, "", err
 	}
-	if strings.TrimSpace(name) == "" {
-		name = "Host TV Wall"
+
+	title = truncate(strings.TrimSpace(title), 80)
+	if title == "" {
+		title = "Hearth Meeting"
 	}
-	id, err := randomHex(12)
+	hostName = truncate(strings.TrimSpace(hostName), 48)
+	if hostName == "" {
+		hostName = "Host"
+	}
+
+	meetingID, err := randomHex(6)
 	if err != nil {
-		return nil, "", err
+		return nil, MeetingSummary{}, PublicDevice{}, "", err
 	}
-	token, err := randomHex(32)
+	hostToken, err := randomHex(32)
 	if err != nil {
-		return nil, "", err
+		return nil, MeetingSummary{}, PublicDevice{}, "", err
+	}
+	inviteToken, err := randomBase64URL(24)
+	if err != nil {
+		return nil, MeetingSummary{}, PublicDevice{}, "", err
+	}
+	deviceID, err := randomHex(12)
+	if err != nil {
+		return nil, MeetingSummary{}, PublicDevice{}, "", err
+	}
+	sessionToken, err := randomHex(32)
+	if err != nil {
+		return nil, MeetingSummary{}, PublicDevice{}, "", err
 	}
 
 	now := m.nowFn().UTC()
+	ip := normalizeIP(remoteIP)
+
+	mtg := &Meeting{
+		ID:           meetingID,
+		Title:        title,
+		HostName:     hostName,
+		AccessMode:   accessMode,
+		HostToken:    hostToken,
+		InviteToken:  inviteToken,
+		CreatedAt:    now,
+		HostDeviceID: deviceID,
+	}
 	dev := &Device{
-		ID:          id,
-		Name:        truncate(name, 48),
+		ID:          deviceID,
+		Name:        hostName,
 		Role:        RoleHost,
 		Status:      StatusApproved,
-		IP:          normalizeIP(remoteIP),
+		IP:          ip,
 		PublicKey:   jwk,
 		Fingerprint: fp,
 		SAS:         sas,
+		MeetingID:   meetingID,
 		CreatedAt:   now,
 		ApprovedAt:  now,
 		pub:         pub,
@@ -222,129 +259,190 @@ func (m *Manager) CreateHostSession(remoteIP string, name string, jwk RawECDSAP2
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.devices[id] = dev
-	m.sessions[token] = &Session{
-		Token:     token,
-		DeviceID:  id,
+	m.meetings[meetingID] = mtg
+	m.devices[deviceID] = dev
+	m.sessions[sessionToken] = &Session{
+		Token:     sessionToken,
+		DeviceID:  deviceID,
+		MeetingID: meetingID,
 		Role:      RoleHost,
-		IP:        dev.IP,
+		IP:        ip,
 		CreatedAt: now,
 	}
-	pd := dev.toPublic(true)
-	return &pd, token, nil
+
+	mtgCopy := *mtg
+	summary := m.meetingSummaryLocked(mtg)
+	return &mtgCopy, summary, dev.toPublic(), sessionToken, nil
 }
 
-// CreateInvite issues a single-use pairing code and QR token.
-func (m *Manager) CreateInvite(role Role, autoApprove bool, ttl time.Duration) (*Invite, error) {
-	if !IsValidPairRole(role) {
-		return nil, ErrInvalidRole
+// GetMeeting returns a copy of the meeting and its public summary.
+func (m *Manager) GetMeeting(meetingID string) (*Meeting, MeetingSummary, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	mtg, ok := m.meetings[meetingID]
+	if !ok {
+		return nil, MeetingSummary{}, false
 	}
-	if ttl <= 0 {
-		ttl = DefaultInviteTTL
-	}
-	id, err := randomHex(8)
-	if err != nil {
-		return nil, err
-	}
-	code, err := generatePairCode()
-	if err != nil {
-		return nil, err
-	}
-	qrToken, err := randomBase64URL(32)
-	if err != nil {
-		return nil, err
-	}
+	cp := *mtg
+	return &cp, m.meetingSummaryLocked(mtg), true
+}
 
-	inv := &Invite{
-		ID:          id,
-		Code:        code,
-		QRToken:     qrToken,
-		Role:        role,
-		AutoApprove: autoApprove,
-		ExpiresAt:   m.nowFn().UTC().Add(ttl),
+// MeetingSummaryFor returns the public summary for a meeting ID.
+func (m *Manager) MeetingSummaryFor(meetingID string) (MeetingSummary, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	mtg, ok := m.meetings[meetingID]
+	if !ok {
+		return MeetingSummary{}, false
 	}
+	return m.meetingSummaryLocked(mtg), true
+}
 
+// ListMeetings returns public summaries for all active meetings sorted by creation time (newest first).
+func (m *Manager) ListMeetings() []MeetingSummary {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]MeetingSummary, 0, len(m.meetings))
+	for _, mtg := range m.meetings {
+		out = append(out, m.meetingSummaryLocked(mtg))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt > out[j].CreatedAt
+	})
+	return out
+}
+
+// UpdateMeeting updates mutable meeting properties and optionally rotates the invite token.
+func (m *Manager) UpdateMeeting(meetingID string, title *string, accessMode *AccessMode, rotateInvite bool) (*Meeting, MeetingSummary, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.cleanupExpiredLocked()
-	m.invites[id] = inv
-	cp := *inv
-	return &cp, nil
+	mtg, ok := m.meetings[meetingID]
+	if !ok {
+		return nil, MeetingSummary{}, ErrMeetingNotFound
+	}
+	if accessMode != nil {
+		if !IsValidAccessMode(*accessMode) {
+			return nil, MeetingSummary{}, ErrInvalidAccessMode
+		}
+		mtg.AccessMode = *accessMode
+	}
+	if title != nil {
+		trimmed := truncate(strings.TrimSpace(*title), 80)
+		if trimmed != "" {
+			mtg.Title = trimmed
+		}
+	}
+	if rotateInvite {
+		tok, err := randomBase64URL(24)
+		if err != nil {
+			return nil, MeetingSummary{}, err
+		}
+		mtg.InviteToken = tok
+	}
+	cp := *mtg
+	return &cp, m.meetingSummaryLocked(mtg), nil
 }
 
-// RequestPair validates a single-use invite, registers the device's ECDSA public key,
-// and marks it pending (or approved if the invite allowed QR auto-approval).
-func (m *Manager) RequestPair(codeOrToken, deviceName, remoteIP string, jwk RawECDSAP256JWK) (*PublicDevice, error) {
+// ValidateMeetingHostToken verifies the X-Host-Token header for a specific meeting in constant time.
+func (m *Manager) ValidateMeetingHostToken(meetingID, token string) bool {
+	if len(token) == 0 {
+		return false
+	}
+	m.mu.RLock()
+	mtg, ok := m.meetings[meetingID]
+	if !ok {
+		m.mu.RUnlock()
+		return false
+	}
+	expected := mtg.HostToken
+	m.mu.RUnlock()
+	if len(token) != len(expected) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
+}
+
+// JoinMeeting registers a member device in a meeting.
+// If the meeting's accessMode is "open", the device is auto-approved; if "approval", it enters as "pending".
+// If inviteToken is non-empty, it must match the meeting's current invite token in constant time.
+func (m *Manager) JoinMeeting(meetingID, name, inviteToken, remoteIP string, jwk RawECDSAP256JWK) (*PublicDevice, AccessMode, error) {
 	ip := normalizeIP(remoteIP)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if m.isRateLimitedLocked(ip) {
-		return nil, ErrRateLimited
+		return nil, "", ErrRateLimited
 	}
 	m.cleanupExpiredLocked()
 
-	matched := m.findValidInviteLocked(codeOrToken)
-	if matched == nil {
-		m.recordFailureLocked(ip)
-		return nil, ErrInvalidInvite
+	mtg, ok := m.meetings[meetingID]
+	if !ok {
+		return nil, "", ErrMeetingNotFound
+	}
+
+	rawInvite := strings.TrimSpace(inviteToken)
+	if rawInvite != "" {
+		if len(rawInvite) != len(mtg.InviteToken) || subtle.ConstantTimeCompare([]byte(rawInvite), []byte(mtg.InviteToken)) != 1 {
+			m.recordFailureLocked(ip)
+			return nil, "", ErrInvalidInvite
+		}
 	}
 
 	pub, fp, sas, err := parseAndFingerprintJWK(jwk)
 	if err != nil {
 		m.recordFailureLocked(ip)
-		return nil, err
+		return nil, "", err
 	}
 
-	id, err := randomHex(12)
+	deviceID, err := randomHex(12)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
-	// Single-use invite is burned immediately on match so it can never be replayed.
-	matched.used = true
-	delete(m.invites, matched.ID)
-
-	name := truncate(strings.TrimSpace(deviceName), 48)
-	if name == "" {
-		name = "Hearth Device"
+	displayName := truncate(strings.TrimSpace(name), 48)
+	if displayName == "" {
+		displayName = "Participant"
 	}
 
 	now := m.nowFn().UTC()
 	status := StatusPending
 	var approvedAt time.Time
-	if matched.AutoApprove {
+	if mtg.AccessMode == AccessModeOpen {
 		status = StatusApproved
 		approvedAt = now
 	}
 
 	dev := &Device{
-		ID:          id,
-		Name:        name,
-		Role:        matched.Role,
+		ID:          deviceID,
+		Name:        displayName,
+		Role:        RoleMember,
 		Status:      status,
 		IP:          ip,
 		PublicKey:   jwk,
 		Fingerprint: fp,
 		SAS:         sas,
+		MeetingID:   meetingID,
 		CreatedAt:   now,
 		ApprovedAt:  approvedAt,
 		pub:         pub,
 	}
-	m.devices[id] = dev
-	pd := dev.toPublic(true)
-	return &pd, nil
+	m.devices[deviceID] = dev
+	pd := dev.toPublic()
+	return &pd, mtg.AccessMode, nil
 }
 
-// DeviceStatusForIP returns a device's pairing status only to the IP that requested it.
-func (m *Manager) DeviceStatusForIP(deviceID, remoteIP string) (DeviceStatus, Role, error) {
+// DeviceStatusForIP returns a device's admission status only to the IP that registered it.
+func (m *Manager) DeviceStatusForIP(meetingID, deviceID, remoteIP string) (DeviceStatus, Role, error) {
 	ip := normalizeIP(remoteIP)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	if _, ok := m.meetings[meetingID]; !ok {
+		return "", "", ErrMeetingNotFound
+	}
 	dev, ok := m.devices[deviceID]
-	if !ok {
+	if !ok || dev.MeetingID != meetingID {
 		return "", "", ErrDeviceNotFound
 	}
 	if dev.IP != ip {
@@ -353,12 +451,37 @@ func (m *Manager) DeviceStatusForIP(deviceID, remoteIP string) (DeviceStatus, Ro
 	return dev.Status, dev.Role, nil
 }
 
-// ApproveDevice transitions a pending device into approved state.
-func (m *Manager) ApproveDevice(deviceID string) (*PublicDevice, error) {
+// ListMeetingDevices returns all devices registered to the specified meeting.
+func (m *Manager) ListMeetingDevices(meetingID string) ([]PublicDevice, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.meetings[meetingID]; !ok {
+		return nil, ErrMeetingNotFound
+	}
+	out := make([]PublicDevice, 0)
+	for _, dev := range m.devices {
+		if dev.MeetingID == meetingID {
+			out = append(out, dev.toPublic())
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Role != out[j].Role {
+			return out[i].Role == RoleHost
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out, nil
+}
+
+// ApproveDevice transitions a pending member device in the given meeting into approved state.
+func (m *Manager) ApproveDevice(meetingID, deviceID string) (*PublicDevice, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, ok := m.meetings[meetingID]; !ok {
+		return nil, ErrMeetingNotFound
+	}
 	dev, ok := m.devices[deviceID]
-	if !ok {
+	if !ok || dev.MeetingID != meetingID {
 		return nil, ErrDeviceNotFound
 	}
 	if dev.Role == RoleHost {
@@ -366,16 +489,19 @@ func (m *Manager) ApproveDevice(deviceID string) (*PublicDevice, error) {
 	}
 	dev.Status = StatusApproved
 	dev.ApprovedAt = m.nowFn().UTC()
-	pd := dev.toPublic(true)
+	pd := dev.toPublic()
 	return &pd, nil
 }
 
-// RejectDevice marks and removes a pending device.
-func (m *Manager) RejectDevice(deviceID string) error {
+// RejectDevice marks a pending member device rejected, invalidates its sessions, and removes it.
+func (m *Manager) RejectDevice(meetingID, deviceID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, ok := m.meetings[meetingID]; !ok {
+		return ErrMeetingNotFound
+	}
 	dev, ok := m.devices[deviceID]
-	if !ok {
+	if !ok || dev.MeetingID != meetingID {
 		return ErrDeviceNotFound
 	}
 	if dev.Role == RoleHost {
@@ -387,53 +513,55 @@ func (m *Manager) RejectDevice(deviceID string) error {
 	return nil
 }
 
-// RevokeDevice immediately removes a device and invalidates all of its sessions and challenges.
-func (m *Manager) RevokeDevice(deviceID string) error {
+// RevokeDevice removes a member device and invalidates all of its sessions and challenges.
+func (m *Manager) RevokeDevice(meetingID, deviceID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, ok := m.meetings[meetingID]; !ok {
+		return ErrMeetingNotFound
+	}
 	dev, ok := m.devices[deviceID]
-	if !ok {
+	if !ok || dev.MeetingID != meetingID {
 		return ErrDeviceNotFound
 	}
 	if dev.Role == RoleHost {
 		return ErrForbidden
 	}
+	dev.Status = StatusRevoked
 	m.revokeSessionsForDeviceLocked(deviceID)
 	delete(m.devices, deviceID)
 	return nil
 }
 
-// PanicRevokeAll immediately wipes all non-host devices, invites, challenges, and sessions.
+// EndMeeting destroys a meeting and removes all of its devices, challenges, and sessions.
+func (m *Manager) EndMeeting(meetingID string) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.meetings[meetingID]; !ok {
+		return 0, ErrMeetingNotFound
+	}
+	removed := 0
+	for id, dev := range m.devices {
+		if dev.MeetingID == meetingID {
+			m.revokeSessionsForDeviceLocked(id)
+			delete(m.devices, id)
+			removed++
+		}
+	}
+	delete(m.meetings, meetingID)
+	return removed, nil
+}
+
+// PanicRevokeAll immediately wipes all meetings, devices, challenges, and sessions from RAM.
 func (m *Manager) PanicRevokeAll() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	removed := 0
-	for id, dev := range m.devices {
-		if dev.Role == RoleHost {
-			continue
-		}
-		delete(m.devices, id)
-		removed++
-	}
-	for tok, sess := range m.sessions {
-		if sess.Role != RoleHost {
-			delete(m.sessions, tok)
-		}
-	}
-	clear(m.invites)
+	removed := len(m.devices)
+	clear(m.meetings)
+	clear(m.devices)
+	clear(m.sessions)
 	clear(m.challenges)
 	return removed
-}
-
-// ListDevices returns all devices for the loopback Host Admin view.
-func (m *Manager) ListDevices() []PublicDevice {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]PublicDevice, 0, len(m.devices))
-	for _, dev := range m.devices {
-		out = append(out, dev.toPublic(true))
-	}
-	return out
 }
 
 // IssueChallenge creates a single-use random nonce for an approved device matching remoteIP.
@@ -512,11 +640,12 @@ func (m *Manager) VerifyChallenge(deviceID, remoteIP, nonceB64, sigB64 string) (
 	m.sessions[token] = &Session{
 		Token:     token,
 		DeviceID:  dev.ID,
+		MeetingID: dev.MeetingID,
 		Role:      dev.Role,
 		IP:        ip,
 		CreatedAt: m.nowFn().UTC(),
 	}
-	pd := dev.toPublic(false)
+	pd := dev.toPublic()
 	return &pd, token, nil
 }
 
@@ -547,39 +676,43 @@ func (m *Manager) ValidateSession(token, remoteIP string) (*Session, *PublicDevi
 		return nil, nil, ErrDeviceNotAllowed
 	}
 	sessCopy := *matched
-	pd := dev.toPublic(false)
+	pd := dev.toPublic()
 	return &sessCopy, &pd, nil
 }
 
 // Logout invalidates the given session token.
 func (m *Manager) Logout(token string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.sessions, token)
+	_, _ = m.LogoutWithSession(token)
 }
 
-func (m *Manager) findValidInviteLocked(codeOrToken string) *Invite {
-	raw := strings.TrimSpace(codeOrToken)
-	if raw == "" {
-		return nil
+// LogoutWithSession removes the session token and returns a copy of the removed session, if present.
+func (m *Manager) LogoutWithSession(token string) (*Session, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[token]
+	if !ok {
+		return nil, false
 	}
-	normalizedCode := strings.ToUpper(strings.ReplaceAll(strings.ReplaceAll(raw, "-", ""), " ", ""))
-	now := m.nowFn().UTC()
+	cp := *sess
+	delete(m.sessions, token)
+	return &cp, true
+}
 
-	var match *Invite
-	for _, inv := range m.invites {
-		if inv.used || now.After(inv.ExpiresAt) {
-			continue
-		}
-		invCode := strings.ReplaceAll(inv.Code, "-", "")
-		if len(inv.QRToken) == len(raw) && subtle.ConstantTimeCompare([]byte(inv.QRToken), []byte(raw)) == 1 {
-			match = inv
-		}
-		if len(invCode) == len(normalizedCode) && subtle.ConstantTimeCompare([]byte(invCode), []byte(normalizedCode)) == 1 {
-			match = inv
+func (m *Manager) meetingSummaryLocked(mtg *Meeting) MeetingSummary {
+	count := 0
+	for _, dev := range m.devices {
+		if dev.MeetingID == mtg.ID && dev.Status == StatusApproved {
+			count++
 		}
 	}
-	return match
+	return MeetingSummary{
+		ID:               mtg.ID,
+		Title:            mtg.Title,
+		HostName:         mtg.HostName,
+		AccessMode:       mtg.AccessMode,
+		ParticipantCount: count,
+		CreatedAt:        mtg.CreatedAt.UTC().Format(time.RFC3339),
+	}
 }
 
 func (m *Manager) revokeSessionsForDeviceLocked(deviceID string) {
@@ -597,11 +730,6 @@ func (m *Manager) revokeSessionsForDeviceLocked(deviceID string) {
 
 func (m *Manager) cleanupExpiredLocked() {
 	now := m.nowFn().UTC()
-	for id, inv := range m.invites {
-		if inv.used || now.After(inv.ExpiresAt) {
-			delete(m.invites, id)
-		}
-	}
 	for nonce, ch := range m.challenges {
 		if now.After(ch.ExpiresAt) {
 			delete(m.challenges, nonce)
@@ -636,20 +764,17 @@ func (m *Manager) recordFailureLocked(ip string) {
 	b.count++
 }
 
-func (d *Device) toPublic(includeIP bool) PublicDevice {
-	pd := PublicDevice{
+func (d *Device) toPublic() PublicDevice {
+	return PublicDevice{
 		ID:          d.ID,
 		Name:        d.Name,
 		Role:        d.Role,
 		Status:      d.Status,
-		PublicKey:   d.PublicKey,
 		Fingerprint: d.Fingerprint,
 		SAS:         append([]string(nil), d.SAS...),
+		PublicKey:   d.PublicKey,
+		MeetingID:   d.MeetingID,
 	}
-	if includeIP {
-		pd.IP = d.IP
-	}
-	return pd
 }
 
 func parseAndFingerprintJWK(jwk RawECDSAP256JWK) (*ecdsa.PublicKey, string, []string, error) {
@@ -713,21 +838,6 @@ func decodeFlexBase64(s string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(s)
 }
 
-func generatePairCode() (string, error) {
-	buf := make([]byte, 8)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	var out strings.Builder
-	for i := 0; i < 8; i++ {
-		if i == 4 {
-			out.WriteByte('-')
-		}
-		out.WriteByte(crockfordAlphabet[int(buf[i])%len(crockfordAlphabet)])
-	}
-	return out.String(), nil
-}
-
 func randomHex(nBytes int) (string, error) {
 	b := make([]byte, nBytes)
 	if _, err := rand.Read(b); err != nil {
@@ -757,11 +867,6 @@ func normalizeIP(addr string) string {
 		return ip4.String()
 	}
 	return ip.String()
-}
-
-func isLoopbackIP(addr string) bool {
-	ip := net.ParseIP(normalizeIP(addr))
-	return ip != nil && ip.IsLoopback()
 }
 
 func truncate(s string, max int) string {

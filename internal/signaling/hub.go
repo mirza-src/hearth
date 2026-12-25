@@ -38,7 +38,7 @@ func (c *client) closeWith(code websocket.StatusCode, reason string) {
 	})
 }
 
-// Hub routes encrypted signaling messages strictly in RAM with role-based ACLs.
+// Hub routes encrypted signaling messages strictly in RAM scoped per meetingId.
 // It never logs or persists SDP, keys, or media metadata.
 type Hub struct {
 	auth       *auth.Manager
@@ -82,54 +82,54 @@ func (h *Hub) ServeWS(ctx context.Context, conn *websocket.Conn, remoteIP string
 		return
 	}
 
-	defaultMode := "wall"
-	switch dev.Role {
-	case auth.RoleCamera:
-		defaultMode = "camera"
-	case auth.RoleCaller:
-		defaultMode = "call"
-	}
-
 	c := &client{
 		conn:      conn,
 		sessionID: sess.Token,
 		state: PeerState{
 			PublicDevice: *dev,
-			Mode:         defaultMode,
-			Streaming:    false,
+			VideoOn:      false,
+			AudioOn:      false,
+			ScreenOn:     false,
 		},
 		sendCh: make(chan OutboundMessage, 64),
 	}
 
-	// Register client and snapshot visible peers.
+	// Register client and snapshot visible peers within the same meeting.
 	h.mu.Lock()
-	if old, exists := h.clients[dev.ID]; exists {
-		old.closeWith(websocket.StatusNormalClosure, "replaced")
-	}
+	old := h.clients[dev.ID]
 	h.clients[dev.ID] = c
 
-	visiblePeers := make([]PeerState, 0, len(h.clients))
-	notifyJoin := make([]*client, 0, len(h.clients))
+	visiblePeers := make([]PeerState, 0)
+	notifyJoin := make([]*client, 0)
 	for id, other := range h.clients {
 		if id == dev.ID {
 			continue
 		}
-		if CanSee(c.state.Role, other.state.Role) {
+		if CanSee(c.state.MeetingID, other.state.MeetingID) {
 			visiblePeers = append(visiblePeers, other.state)
-		}
-		if CanSee(other.state.Role, c.state.Role) {
 			notifyJoin = append(notifyJoin, other)
 		}
 	}
 	h.mu.Unlock()
 
+	if old != nil {
+		go old.closeWith(websocket.StatusNormalClosure, "replaced")
+	}
+
+	var mtgSummary *auth.MeetingSummary
+	if s, ok := h.auth.MeetingSummaryFor(dev.MeetingID); ok {
+		mtgSummary = &s
+	}
+
+	selfCopy := c.state
 	c.enqueue(OutboundMessage{
-		Type:      "welcome",
-		Self:      &c.state,
-		Peers:     visiblePeers,
-		StrictE2E: h.strictE2EE,
+		Type:       "welcome",
+		Self:       &selfCopy,
+		Peers:      visiblePeers,
+		Meeting:    mtgSummary,
+		StrictE2EE: h.strictE2EE,
 	})
-	joinMsg := OutboundMessage{Type: "peer-joined", Peer: &c.state}
+	joinMsg := OutboundMessage{Type: "peer-joined", Peer: &selfCopy}
 	for _, other := range notifyJoin {
 		other.enqueue(joinMsg)
 	}
@@ -187,8 +187,8 @@ func (h *Hub) handleMessage(from *client, msg InboundMessage) {
 			from.enqueue(OutboundMessage{Type: "error", Error: "target peer offline"})
 			return
 		}
-		if !CanRelay(from.state.Role, target.state.Role, msg.Subtype) {
-			from.enqueue(OutboundMessage{Type: "error", Error: "relay forbidden by role ACL"})
+		if !CanRelay(from.state.MeetingID, target.state.MeetingID, msg.Subtype) {
+			from.enqueue(OutboundMessage{Type: "error", Error: "relay forbidden"})
 			return
 		}
 		// Always stamp From server-side to prevent sender spoofing.
@@ -201,26 +201,25 @@ func (h *Hub) handleMessage(from *client, msg InboundMessage) {
 
 	case "status-update":
 		h.mu.Lock()
-		if msg.Mode != "" {
-			if from.state.Role == auth.RoleCamera {
-				from.state.Mode = "camera"
-			} else if msg.Mode == "wall" || msg.Mode == "call" || msg.Mode == "camera" {
-				from.state.Mode = msg.Mode
-			}
+		if msg.VideoOn != nil {
+			from.state.VideoOn = *msg.VideoOn
 		}
-		if msg.Streaming != nil {
-			from.state.Streaming = *msg.Streaming
+		if msg.AudioOn != nil {
+			from.state.AudioOn = *msg.AudioOn
+		}
+		if msg.ScreenOn != nil {
+			from.state.ScreenOn = *msg.ScreenOn
 		}
 		if msg.Name != "" {
 			from.state.Name = msg.Name
 		}
 		snapshot := from.state
-		recipients := make([]*client, 0, len(h.clients))
+		recipients := make([]*client, 0)
 		for id, other := range h.clients {
 			if id == from.state.ID {
 				continue
 			}
-			if CanSee(other.state.Role, snapshot.Role) {
+			if CanSee(other.state.MeetingID, snapshot.MeetingID) {
 				recipients = append(recipients, other)
 			}
 		}
@@ -244,13 +243,24 @@ func (h *Hub) removeClient(deviceID string, c *client) {
 		return
 	}
 	delete(h.clients, deviceID)
-	recipients := make([]*client, 0, len(h.clients))
-	for _, other := range h.clients {
-		if CanSee(other.state.Role, c.state.Role) {
-			recipients = append(recipients, other)
+	isHost := c.state.Role == auth.RoleHost
+	meetingID := c.state.MeetingID
+	var recipients []*client
+	if !(isHost && meetingID != "") {
+		recipients = make([]*client, 0)
+		for _, other := range h.clients {
+			if CanSee(other.state.MeetingID, meetingID) {
+				recipients = append(recipients, other)
+			}
 		}
 	}
 	h.mu.Unlock()
+
+	if isHost && meetingID != "" {
+		_, _ = h.auth.EndMeeting(meetingID)
+		h.DisconnectMeetingWithReason(meetingID, "host-left")
+		return
+	}
 
 	left := OutboundMessage{Type: "peer-left", PeerID: deviceID}
 	for _, other := range recipients {
@@ -258,27 +268,42 @@ func (h *Hub) removeClient(deviceID string, c *client) {
 	}
 }
 
-// BroadcastHostEvent delivers administrative updates exclusively to connected Host clients.
-func (h *Hub) BroadcastHostEvent(event string, data any) {
+// BroadcastHostEvent delivers administrative updates exclusively to connected Host clients in meetingID.
+func (h *Hub) BroadcastHostEvent(meetingID, event string, data any) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	msg := OutboundMessage{Type: "host-event", Event: event, Data: data}
 	for _, c := range h.clients {
-		if c.state.Role == auth.RoleHost {
+		if c.state.MeetingID == meetingID && c.state.Role == auth.RoleHost {
 			c.enqueue(msg)
 		}
 	}
 }
 
-// OnlineDeviceIDs returns a set of currently connected device IDs.
-func (h *Hub) OnlineDeviceIDs() map[string]bool {
+// OnlineDeviceIDsForMeeting returns a set of currently connected device IDs for a meeting.
+func (h *Hub) OnlineDeviceIDsForMeeting(meetingID string) map[string]bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	out := make(map[string]bool, len(h.clients))
-	for id := range h.clients {
-		out[id] = true
+	out := make(map[string]bool)
+	for id, c := range h.clients {
+		if c.state.MeetingID == meetingID {
+			out[id] = true
+		}
 	}
 	return out
+}
+
+// OnlineCountForMeeting returns the number of currently connected peers in a meeting.
+func (h *Hub) OnlineCountForMeeting(meetingID string) int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	n := 0
+	for _, c := range h.clients {
+		if c.state.MeetingID == meetingID {
+			n++
+		}
+	}
+	return n
 }
 
 // DisconnectDevice notifies and forcibly closes a revoked device's socket.
@@ -293,6 +318,31 @@ func (h *Hub) DisconnectDevice(deviceID string) {
 	time.AfterFunc(50*time.Millisecond, func() {
 		c.closeWith(websocket.StatusPolicyViolation, "revoked")
 	})
+}
+
+// DisconnectMeeting notifies and closes every connected client socket in meetingID.
+func (h *Hub) DisconnectMeeting(meetingID string) {
+	h.DisconnectMeetingWithReason(meetingID, "meeting-ended")
+}
+
+// DisconnectMeetingWithReason notifies every connected client socket in meetingID with reason
+// and closes their sockets after a short grace window.
+func (h *Hub) DisconnectMeetingWithReason(meetingID, reason string) {
+	h.mu.RLock()
+	targets := make([]*client, 0)
+	for _, c := range h.clients {
+		if c.state.MeetingID == meetingID {
+			targets = append(targets, c)
+		}
+	}
+	h.mu.RUnlock()
+	for _, c := range targets {
+		c.enqueue(OutboundMessage{Type: "revoked", Reason: reason})
+		go func(cl *client) {
+			time.Sleep(50 * time.Millisecond)
+			cl.closeWith(websocket.StatusPolicyViolation, reason)
+		}(c)
+	}
 }
 
 // DisconnectAllNonHost immediately notifies and closes every non-host client socket.

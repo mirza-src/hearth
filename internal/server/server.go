@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -16,10 +18,17 @@ import (
 	"github.com/mirza-src/hearth/internal/signaling"
 )
 
-// Config configures the Hearth HTTPS/WSS server.
+// Config configures the Hearth HTTP/HTTPS and WebSocket signaling server.
 type Config struct {
 	Port       int
 	StrictE2EE bool
+	NoTLS      bool
+	PublicURL  string
+	BasePath   string
+	WSURL      string
+	WSOrigins  []string
+	TrustProxy []*net.IPNet
+	ICEServers []string
 	Auth       *auth.Manager
 	Hub        *signaling.Hub
 	Certs      *certs.Bundle
@@ -27,8 +36,8 @@ type Config struct {
 	StartedAt  time.Time
 }
 
-// Server serves the embedded PWA, zero-trust pairing/auth API, loopback host admin API,
-// and RAM-only WebSocket signaling hub strictly over TLS 1.3.
+// Server serves the embedded PWA, zero-trust meeting/auth REST API,
+// and RAM-only WebSocket signaling hub.
 type Server struct {
 	cfg     Config
 	mux     *http.ServeMux
@@ -41,6 +50,13 @@ func New(cfg Config) (*Server, error) {
 	if cfg.StartedAt.IsZero() {
 		cfg.StartedAt = time.Now().UTC()
 	}
+	cfg.BasePath = NormalizeBasePath(cfg.BasePath)
+	cfg.PublicURL = strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
+	cfg.WSURL = strings.TrimSpace(cfg.WSURL)
+	if cfg.ICEServers == nil {
+		cfg.ICEServers = []string{}
+	}
+
 	sub, err := webFS()
 	if err != nil {
 		return nil, err
@@ -51,51 +67,59 @@ func New(cfg Config) (*Server, error) {
 		web: sub,
 	}
 	s.routes()
-	s.handler = securityHeaders(s.mux)
+	h := stripBasePath(cfg.BasePath, s.mux)
+	s.handler = securityHeaders(h, cfg)
 	return s, nil
 }
 
-// Handler returns the root http.Handler with strict security headers applied.
+// Handler returns the root http.Handler with base-path stripping and security headers applied.
 func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
+// WebSocketHandler returns a standalone handler for mounting on a dedicated WS listener port.
+func (s *Server) WebSocketHandler() http.Handler {
+	return http.HandlerFunc(s.handleWS)
+}
+
 func (s *Server) routes() {
-	// Public minimal endpoints (zero sensitive data exposed).
+	// Public config & health endpoints.
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/config", s.handleConfig)
 	s.mux.HandleFunc("GET /ca.crt", s.handleCACert)
 	s.mux.HandleFunc("GET /hearth-ca.mobileconfig", s.handleAppleProfile)
-	s.mux.HandleFunc("POST /api/pair/request", s.handlePairRequest)
-	s.mux.HandleFunc("GET /api/pair/status", s.handlePairStatus)
+
+	// Meetings & participant admission endpoints.
+	s.mux.HandleFunc("GET /api/meetings", s.handleListMeetings)
+	s.mux.HandleFunc("POST /api/meetings", s.handleCreateMeeting)
+	s.mux.HandleFunc("POST /api/meetings/{id}/join", s.handleJoinMeeting)
+	s.mux.HandleFunc("GET /api/meetings/{id}/status", s.handleMeetingStatus)
+
+	// Auth challenge/response & logout endpoints.
 	s.mux.HandleFunc("POST /api/auth/challenge", s.handleAuthChallenge)
 	s.mux.HandleFunc("POST /api/auth/verify", s.handleAuthVerify)
-
-	// Authenticated device endpoints.
-	s.mux.HandleFunc("GET /ws", s.handleWS)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 
-	// Loopback-only Host PC admin endpoints.
-	s.mux.HandleFunc("GET /api/host/info", s.requireHostLoopback(s.handleHostInfo))
-	s.mux.HandleFunc("POST /api/host/session", s.requireHostLoopback(s.handleHostSession))
-	s.mux.HandleFunc("POST /api/host/invites", s.requireHostLoopback(s.handleHostCreateInvite))
-	s.mux.HandleFunc("GET /api/host/devices", s.requireHostLoopback(s.handleHostListDevices))
-	s.mux.HandleFunc("POST /api/host/devices/{id}/approve", s.requireHostLoopback(s.handleHostApprove))
-	s.mux.HandleFunc("POST /api/host/devices/{id}/reject", s.requireHostLoopback(s.handleHostReject))
-	s.mux.HandleFunc("POST /api/host/devices/{id}/revoke", s.requireHostLoopback(s.handleHostRevoke))
-	s.mux.HandleFunc("POST /api/host/panic", s.requireHostLoopback(s.handleHostPanic))
+	// Meeting host control endpoints (authenticated via X-Host-Token).
+	s.mux.HandleFunc("PATCH /api/meetings/{id}", s.requireMeetingHost(s.handleUpdateMeeting))
+	s.mux.HandleFunc("GET /api/meetings/{id}/participants", s.requireMeetingHost(s.handleListParticipants))
+	s.mux.HandleFunc("POST /api/meetings/{id}/participants/{deviceId}/approve", s.requireMeetingHost(s.handleApproveParticipant))
+	s.mux.HandleFunc("POST /api/meetings/{id}/participants/{deviceId}/reject", s.requireMeetingHost(s.handleRejectParticipant))
+	s.mux.HandleFunc("POST /api/meetings/{id}/participants/{deviceId}/revoke", s.requireMeetingHost(s.handleRevokeParticipant))
+	s.mux.HandleFunc("POST /api/meetings/{id}/end", s.requireMeetingHost(s.handleEndMeeting))
+
+	// WebSocket signaling endpoint.
+	s.mux.HandleFunc("GET /ws", s.handleWS)
 
 	// Static embedded PWA fallback.
 	s.mux.HandleFunc("GET /", s.handleStatic)
 }
 
-func (s *Server) requireHostLoopback(next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) requireMeetingHost(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !isLoopbackAddr(r.RemoteAddr) {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "host admin is loopback-only"})
-			return
-		}
+		meetingID := r.PathValue("id")
 		tok := r.Header.Get("X-Host-Token")
-		if !s.cfg.Auth.ValidateHostToken(tok) {
+		if !s.cfg.Auth.ValidateMeetingHostToken(meetingID, tok) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid host token"})
 			return
 		}
@@ -111,33 +135,112 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleCACert(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	scheme, host := extractSchemeHost(r, s.cfg.TrustProxy)
+	publicURL := s.cfg.PublicURL
+	if publicURL == "" && host != "" {
+		publicURL = scheme + "://" + host + s.cfg.BasePath
+	}
+
+	// Only advertise an explicit wsUrl (e.g., separate WebSocket listener via --ws-url).
+	// When empty, Web/Flutter clients derive the URL from their current page/base URL so
+	// subpath reverse proxies like /hearth/ resolve to /hearth/ws automatically.
+	wsURL := s.cfg.WSURL
+
+	basePathOut := s.cfg.BasePath
+	if basePathOut == "" {
+		basePathOut = "/"
+	}
+
+	caFP := ""
+	if s.cfg.Certs != nil {
+		caFP = s.cfg.Certs.Fingerprint
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"wsUrl":         wsURL,
+		"publicUrl":     publicURL,
+		"basePath":      basePathOut,
+		"strictE2EE":    s.cfg.StrictE2EE,
+		"tlsEnabled":    !s.cfg.NoTLS,
+		"caFingerprint": caFP,
+		"iceServers":    s.cfg.ICEServers,
+	})
+}
+
+func (s *Server) handleCACert(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Certs == nil || len(s.cfg.Certs.CAPEM) == 0 {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "application/x-x509-ca-cert")
 	w.Header().Set("Content-Disposition", `attachment; filename="hearth-root-ca.crt"`)
 	_, _ = w.Write(s.cfg.Certs.CAPEM)
 }
 
-func (s *Server) handleAppleProfile(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleAppleProfile(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Certs == nil || len(s.cfg.Certs.CAPEM) == 0 {
+		http.NotFound(w, r)
+		return
+	}
 	profile := certs.AppleMobileConfig(s.cfg.Certs.CAPEM)
 	w.Header().Set("Content-Type", "application/x-apple-aspen-config")
 	w.Header().Set("Content-Disposition", `attachment; filename="hearth-ca.mobileconfig"`)
 	_, _ = w.Write(profile)
 }
 
-func (s *Server) handlePairRequest(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleListMeetings(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"meetings": s.cfg.Auth.ListMeetings(),
+	})
+}
+
+func (s *Server) handleCreateMeeting(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Code      string               `json:"code"`
-		Name      string               `json:"name"`
-		PublicKey auth.RawECDSAP256JWK `json:"publicKey"`
+		Title      string               `json:"title"`
+		HostName   string               `json:"hostName"`
+		AccessMode auth.AccessMode      `json:"accessMode"`
+		PublicKey  auth.RawECDSAP256JWK `json:"publicKey"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
 	}
-	dev, err := s.cfg.Auth.RequestPair(req.Code, req.Name, r.RemoteAddr, req.PublicKey)
+	clientIP := extractClientIP(r, s.cfg.TrustProxy)
+	mtg, summary, dev, sessionToken, err := s.cfg.Auth.CreateMeeting(req.Title, req.HostName, req.AccessMode, clientIP, req.PublicKey)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	joinURL := s.buildJoinURL(r, mtg.ID, mtg.InviteToken)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"meeting":     summary,
+		"hostToken":   mtg.HostToken,
+		"token":       sessionToken,
+		"device":      dev,
+		"inviteToken": mtg.InviteToken,
+		"joinUrl":     joinURL,
+	})
+}
+
+func (s *Server) handleJoinMeeting(w http.ResponseWriter, r *http.Request) {
+	meetingID := r.PathValue("id")
+	var req struct {
+		Name        string               `json:"name"`
+		InviteToken string               `json:"inviteToken"`
+		PublicKey   auth.RawECDSAP256JWK `json:"publicKey"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	clientIP := extractClientIP(r, s.cfg.TrustProxy)
+	dev, mode, err := s.cfg.Auth.JoinMeeting(meetingID, req.Name, req.InviteToken, clientIP, req.PublicKey)
 	if err != nil {
 		status := http.StatusUnauthorized
 		switch {
+		case errors.Is(err, auth.ErrMeetingNotFound):
+			status = http.StatusNotFound
 		case errors.Is(err, auth.ErrRateLimited):
 			status = http.StatusTooManyRequests
 		case errors.Is(err, auth.ErrInvalidPublicKey):
@@ -146,34 +249,137 @@ func (s *Server) handlePairRequest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
+
 	if dev.Status == auth.StatusPending {
-		s.cfg.Hub.BroadcastHostEvent("pair-pending", dev)
-	} else {
-		s.cfg.Hub.BroadcastHostEvent("device-list", s.enrichDevices())
+		s.cfg.Hub.BroadcastHostEvent(meetingID, "join-pending", dev)
+	}
+	if list, err := s.enrichParticipants(meetingID); err == nil {
+		s.cfg.Hub.BroadcastHostEvent(meetingID, "participant-list", list)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"device": dev,
+		"device":     dev,
+		"accessMode": mode,
 	})
 }
 
-func (s *Server) handlePairStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleMeetingStatus(w http.ResponseWriter, r *http.Request) {
+	meetingID := r.PathValue("id")
 	deviceID := strings.TrimSpace(r.URL.Query().Get("deviceId"))
 	if deviceID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing deviceId"})
 		return
 	}
-	status, role, err := s.cfg.Auth.DeviceStatusForIP(deviceID, r.RemoteAddr)
+	clientIP := extractClientIP(r, s.cfg.TrustProxy)
+	status, role, err := s.cfg.Auth.DeviceStatusForIP(meetingID, deviceID, clientIP)
 	if err != nil {
-		if errors.Is(err, auth.ErrIPMismatch) {
+		switch {
+		case errors.Is(err, auth.ErrIPMismatch):
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
-			return
+		default:
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		}
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": status,
 		"role":   role,
+	})
+}
+
+func (s *Server) handleUpdateMeeting(w http.ResponseWriter, r *http.Request) {
+	meetingID := r.PathValue("id")
+	var req struct {
+		Title        *string          `json:"title"`
+		AccessMode   *auth.AccessMode `json:"accessMode"`
+		RotateInvite bool             `json:"rotateInvite"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	mtg, summary, err := s.cfg.Auth.UpdateMeeting(meetingID, req.Title, req.AccessMode, req.RotateInvite)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, auth.ErrMeetingNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	s.cfg.Hub.BroadcastHostEvent(meetingID, "meeting-updated", summary)
+	joinURL := s.buildJoinURL(r, mtg.ID, mtg.InviteToken)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"meeting":     summary,
+		"inviteToken": mtg.InviteToken,
+		"joinUrl":     joinURL,
+	})
+}
+
+func (s *Server) handleListParticipants(w http.ResponseWriter, r *http.Request) {
+	meetingID := r.PathValue("id")
+	list, err := s.enrichParticipants(meetingID)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"participants": list,
+	})
+}
+
+func (s *Server) handleApproveParticipant(w http.ResponseWriter, r *http.Request) {
+	meetingID := r.PathValue("id")
+	deviceID := r.PathValue("deviceId")
+	dev, err := s.cfg.Auth.ApproveDevice(meetingID, deviceID)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	if list, err := s.enrichParticipants(meetingID); err == nil {
+		s.cfg.Hub.BroadcastHostEvent(meetingID, "participant-list", list)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"device": dev})
+}
+
+func (s *Server) handleRejectParticipant(w http.ResponseWriter, r *http.Request) {
+	meetingID := r.PathValue("id")
+	deviceID := r.PathValue("deviceId")
+	if err := s.cfg.Auth.RejectDevice(meetingID, deviceID); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	s.cfg.Hub.DisconnectDevice(deviceID)
+	if list, err := s.enrichParticipants(meetingID); err == nil {
+		s.cfg.Hub.BroadcastHostEvent(meetingID, "participant-list", list)
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "rejected"})
+}
+
+func (s *Server) handleRevokeParticipant(w http.ResponseWriter, r *http.Request) {
+	meetingID := r.PathValue("id")
+	deviceID := r.PathValue("deviceId")
+	if err := s.cfg.Auth.RevokeDevice(meetingID, deviceID); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	s.cfg.Hub.DisconnectDevice(deviceID)
+	if list, err := s.enrichParticipants(meetingID); err == nil {
+		s.cfg.Hub.BroadcastHostEvent(meetingID, "participant-list", list)
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
+}
+
+func (s *Server) handleEndMeeting(w http.ResponseWriter, r *http.Request) {
+	meetingID := r.PathValue("id")
+	removed, err := s.cfg.Auth.EndMeeting(meetingID)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	s.cfg.Hub.DisconnectMeeting(meetingID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ended",
+		"removed": removed,
 	})
 }
 
@@ -185,7 +391,8 @@ func (s *Server) handleAuthChallenge(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing deviceId"})
 		return
 	}
-	nonce, err := s.cfg.Auth.IssueChallenge(req.DeviceID, r.RemoteAddr)
+	clientIP := extractClientIP(r, s.cfg.TrustProxy)
+	nonce, err := s.cfg.Auth.IssueChallenge(req.DeviceID, clientIP)
 	if err != nil {
 		status := http.StatusUnauthorized
 		if errors.Is(err, auth.ErrIPMismatch) {
@@ -207,7 +414,8 @@ func (s *Server) handleAuthVerify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
 	}
-	dev, token, err := s.cfg.Auth.VerifyChallenge(req.DeviceID, r.RemoteAddr, req.Nonce, req.Signature)
+	clientIP := extractClientIP(r, s.cfg.TrustProxy)
+	dev, token, err := s.cfg.Auth.VerifyChallenge(req.DeviceID, clientIP, req.Nonce, req.Signature)
 	if err != nil {
 		status := http.StatusUnauthorized
 		if errors.Is(err, auth.ErrRateLimited) {
@@ -225,146 +433,70 @@ func (s *Server) handleAuthVerify(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	tok := extractBearer(r)
 	if tok != "" {
-		s.cfg.Auth.Logout(tok)
+		if sess, ok := s.cfg.Auth.LogoutWithSession(tok); ok && sess.Role == auth.RoleHost && sess.MeetingID != "" {
+			_, _ = s.cfg.Auth.EndMeeting(sess.MeetingID)
+			s.cfg.Hub.DisconnectMeetingWithReason(sess.MeetingID, "host-left")
+		}
 	}
 	w.Header().Set("Clear-Site-Data", `"cache", "storage"`)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		// Same-origin enforcement protects against CSWSH from other browser tabs.
-		InsecureSkipVerify: false,
-	})
+	opts := &websocket.AcceptOptions{
+		OriginPatterns: s.wsOriginPatterns(r),
+	}
+	conn, err := websocket.Accept(w, r, opts)
 	if err != nil {
 		return
 	}
-	s.cfg.Hub.ServeWS(r.Context(), conn, r.RemoteAddr)
+	clientIP := extractClientIP(r, s.cfg.TrustProxy)
+	s.cfg.Hub.ServeWS(r.Context(), conn, clientIP)
 }
 
-func (s *Server) handleHostInfo(w http.ResponseWriter, _ *http.Request) {
-	lanURLs := make([]string, 0, len(s.cfg.NetInfo.IPs)+1)
-	if s.cfg.NetInfo.PrimaryIPv4 != "" {
-		lanURLs = append(lanURLs, buildHTTPSURL(s.cfg.NetInfo.PrimaryIPv4, s.cfg.Port))
+func (s *Server) wsOriginPatterns(r *http.Request) []string {
+	var patterns []string
+	for _, p := range s.cfg.WSOrigins {
+		p = strings.TrimSpace(p)
+		if p != "" && !containsString(patterns, p) {
+			patterns = append(patterns, p)
+		}
 	}
-	for _, ip := range s.cfg.NetInfo.IPs {
-		if ip4 := ip.To4(); ip4 != nil {
-			u := buildHTTPSURL(ip4.String(), s.cfg.Port)
-			if !containsString(lanURLs, u) {
-				lanURLs = append(lanURLs, u)
+	if s.cfg.PublicURL != "" {
+		if u, err := url.Parse(s.cfg.PublicURL); err == nil && u.Host != "" {
+			if !containsString(patterns, u.Host) {
+				patterns = append(patterns, u.Host)
 			}
 		}
 	}
-	mdnsURL := buildHTTPSURL(s.cfg.NetInfo.MDNSHost, s.cfg.Port)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"hostname":      s.cfg.NetInfo.Hostname,
-		"mdnsUrl":       mdnsURL,
-		"primaryLanUrl": firstOrDefault(lanURLs, mdnsURL),
-		"lanUrls":       lanURLs,
-		"port":          s.cfg.Port,
-		"caFingerprint": s.cfg.Certs.Fingerprint,
-		"ephemeralTls":  s.cfg.Certs.Ephemeral,
-		"strictE2EE":    s.cfg.StrictE2EE,
-		"uptimeSeconds": int(time.Since(s.cfg.StartedAt).Seconds()),
-	})
+	_, host := extractSchemeHost(r, s.cfg.TrustProxy)
+	if host != "" && !containsString(patterns, host) {
+		patterns = append(patterns, host)
+	}
+	return patterns
 }
 
-func (s *Server) handleHostSession(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name      string               `json:"name"`
-		PublicKey auth.RawECDSAP256JWK `json:"publicKey"`
+func (s *Server) buildJoinURL(r *http.Request, meetingID, inviteToken string) string {
+	base := s.cfg.PublicURL
+	if base == "" {
+		scheme, host := extractSchemeHost(r, s.cfg.TrustProxy)
+		if host != "" {
+			base = scheme + "://" + host + s.cfg.BasePath
+		} else if s.cfg.NetInfo.PrimaryIPv4 != "" {
+			scheme = "https"
+			if s.cfg.NoTLS {
+				scheme = "http"
+			}
+			base = buildURL(scheme, s.cfg.NetInfo.PrimaryIPv4, s.cfg.Port) + s.cfg.BasePath
+		} else {
+			scheme = "https"
+			if s.cfg.NoTLS {
+				scheme = "http"
+			}
+			base = buildURL(scheme, "127.0.0.1", s.cfg.Port) + s.cfg.BasePath
+		}
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
-		return
-	}
-	dev, token, err := s.cfg.Auth.CreateHostSession(r.RemoteAddr, req.Name, req.PublicKey)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"token":  token,
-		"device": dev,
-	})
-}
-
-func (s *Server) handleHostCreateInvite(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Role        auth.Role `json:"role"`
-		AutoApprove bool      `json:"autoApprove"`
-		TTLSeconds  int       `json:"ttlSeconds"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
-		return
-	}
-	ttl := auth.DefaultInviteTTL
-	if req.TTLSeconds >= 15 && req.TTLSeconds <= 300 {
-		ttl = time.Duration(req.TTLSeconds) * time.Second
-	}
-	inv, err := s.cfg.Auth.CreateInvite(req.Role, req.AutoApprove, ttl)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	baseURL := buildHTTPSURL(s.cfg.NetInfo.PrimaryIPv4, s.cfg.Port)
-	if s.cfg.NetInfo.PrimaryIPv4 == "" {
-		baseURL = buildHTTPSURL("127.0.0.1", s.cfg.Port)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"invite": inv,
-		"qrUrl":  baseURL + "/#pair=" + inv.QRToken,
-	})
-}
-
-func (s *Server) handleHostListDevices(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"devices": s.enrichDevices(),
-	})
-}
-
-func (s *Server) handleHostApprove(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	dev, err := s.cfg.Auth.ApproveDevice(id)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-		return
-	}
-	s.cfg.Hub.BroadcastHostEvent("device-list", s.enrichDevices())
-	writeJSON(w, http.StatusOK, map[string]any{"device": dev})
-}
-
-func (s *Server) handleHostReject(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if err := s.cfg.Auth.RejectDevice(id); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-		return
-	}
-	s.cfg.Hub.DisconnectDevice(id)
-	s.cfg.Hub.BroadcastHostEvent("device-list", s.enrichDevices())
-	writeJSON(w, http.StatusOK, map[string]string{"status": "rejected"})
-}
-
-func (s *Server) handleHostRevoke(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if err := s.cfg.Auth.RevokeDevice(id); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-		return
-	}
-	s.cfg.Hub.DisconnectDevice(id)
-	s.cfg.Hub.BroadcastHostEvent("device-list", s.enrichDevices())
-	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
-}
-
-func (s *Server) handleHostPanic(w http.ResponseWriter, _ *http.Request) {
-	removed := s.cfg.Auth.PanicRevokeAll()
-	s.cfg.Hub.DisconnectAllNonHost()
-	s.cfg.Hub.BroadcastHostEvent("device-list", s.enrichDevices())
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":  "panic_complete",
-		"removed": removed,
-	})
+	return strings.TrimRight(base, "/") + "/#join=" + meetingID + "&t=" + inviteToken
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
@@ -374,7 +506,6 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		clean = "index.html"
 	}
 	if _, err := fs.Stat(s.web, clean); err != nil {
-		// SPA fallback to index.html if present.
 		clean = "index.html"
 	}
 	data, err := fs.ReadFile(s.web, clean)
@@ -399,22 +530,25 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-type enrichedDevice struct {
+type enrichedParticipant struct {
 	auth.PublicDevice
 	Online bool `json:"online"`
 }
 
-func (s *Server) enrichDevices() []enrichedDevice {
-	list := s.cfg.Auth.ListDevices()
-	online := s.cfg.Hub.OnlineDeviceIDs()
-	out := make([]enrichedDevice, 0, len(list))
+func (s *Server) enrichParticipants(meetingID string) ([]enrichedParticipant, error) {
+	list, err := s.cfg.Auth.ListMeetingDevices(meetingID)
+	if err != nil {
+		return nil, err
+	}
+	online := s.cfg.Hub.OnlineDeviceIDsForMeeting(meetingID)
+	out := make([]enrichedParticipant, 0, len(list))
 	for _, d := range list {
-		out = append(out, enrichedDevice{
+		out = append(out, enrichedParticipant{
 			PublicDevice: d,
 			Online:       online[d.ID],
 		})
 	}
-	return out
+	return out, nil
 }
 
 func decodeJSON(r *http.Request, out any) error {
@@ -430,11 +564,11 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-func buildHTTPSURL(host string, port int) string {
+func buildURL(scheme, host string, port int) string {
 	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
 		host = "[" + host + "]"
 	}
-	return "https://" + host + ":" + itoa(port)
+	return scheme + "://" + host + ":" + itoa(port)
 }
 
 func itoa(n int) string {
@@ -458,11 +592,4 @@ func containsString(list []string, target string) bool {
 		}
 	}
 	return false
-}
-
-func firstOrDefault(list []string, fallback string) string {
-	if len(list) > 0 {
-		return list[0]
-	}
-	return fallback
 }

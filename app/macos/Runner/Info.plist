@@ -28,5 +28,11 @@
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Hearth uses your camera for end-to-end encrypted video meetings.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Hearth uses your microphone for end-to-end encrypted voice meetings.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Hearth discovers and hosts private meetings on your local network.</string>
 </dict>
 </plist>

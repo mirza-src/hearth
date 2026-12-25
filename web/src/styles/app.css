@@ -10,6 +10,7 @@
   --green: #22c55e;
   --green-dim: rgba(34, 197, 94, 0.15);
   --amber: #f59e0b;
+  --amber-dim: rgba(245, 158, 11, 0.16);
   --red: #ef4444;
   --red-dim: rgba(239, 68, 68, 0.16);
   --radius: 14px;
@@ -48,7 +49,7 @@ button {
   color: var(--text);
   border-radius: 10px;
   padding: 9px 14px;
-  font-size: 0.92rem;
+  font-size: 0.9rem;
   font-weight: 600;
   transition: background 0.15s, border-color 0.15s, transform 0.1s;
 }
@@ -89,6 +90,16 @@ button:disabled {
   background: #166534;
 }
 
+.btn-active {
+  background: var(--green-dim);
+  border-color: var(--green);
+  color: #86efac;
+}
+
+.btn-active:hover:not(:disabled) {
+  background: rgba(34, 197, 94, 0.24);
+}
+
 .btn-danger {
   background: #b91c1c;
   border-color: #ef4444;
@@ -109,8 +120,8 @@ select {
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 11px 14px;
-  font-size: 0.96rem;
+  padding: 10px 13px;
+  font-size: 0.94rem;
   width: 100%;
 }
 
@@ -118,6 +129,12 @@ input:focus,
 select:focus {
   outline: 2px solid var(--accent);
   border-color: var(--accent);
+}
+
+code {
+  font-family: var(--mono);
+  font-size: 0.85em;
+  color: var(--accent);
 }
 
 /* App Shell */
@@ -140,6 +157,14 @@ select:focus {
   flex-wrap: wrap;
 }
 
+.topbar-title {
+  color: var(--muted);
+  font-size: 0.92rem;
+  font-weight: 600;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+}
+
 .brand {
   display: flex;
   align-items: center;
@@ -157,13 +182,22 @@ select:focus {
   box-shadow: 0 0 8px var(--green);
 }
 
+.status-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 6px;
+  flex-shrink: 0;
+}
+
 .badge {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   padding: 4px 10px;
   border-radius: 999px;
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 700;
   border: 1px solid var(--border);
   background: var(--surface-2);
@@ -182,6 +216,12 @@ select:focus {
   background: var(--accent-dim);
 }
 
+.badge-amber {
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.4);
+  background: var(--amber-dim);
+}
+
 .badge-red {
   color: #fca5a5;
   border-color: rgba(239, 68, 68, 0.45);
@@ -195,8 +235,131 @@ select:focus {
   flex-wrap: wrap;
 }
 
-.mode-tabs {
-  display: inline-flex;
+.main-area {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+.muted {
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+/* Banners */
+.error-banner {
+  background: var(--red-dim);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  color: #fecaca;
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 0.88rem;
+}
+
+.notice-banner {
+  background: var(--accent-dim);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 0.88rem;
+}
+
+/* Home View */
+.home-wrap {
+  min-height: 100%;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 28px 20px 48px;
+  overflow-y: auto;
+}
+
+.home-container {
+  width: 100%;
+  max-width: 900px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.home-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.home-name-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 16px;
+}
+
+.home-name-bar label {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.home-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.home-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.home-card h2 {
+  margin: 0;
+  font-size: 1.12rem;
+  letter-spacing: -0.01em;
+}
+
+.meetings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.meeting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.home-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.segmented-toggle {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -204,34 +367,18 @@ select:focus {
   gap: 3px;
 }
 
-.mode-tab {
+.seg-btn {
   border: none;
   background: transparent;
-  padding: 6px 12px;
-  border-radius: 7px;
-  font-size: 0.85rem;
   color: var(--muted);
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 0.84rem;
 }
 
-.mode-tab.active {
+.seg-btn.active {
   background: var(--surface-2);
   color: var(--text);
-}
-
-.main-area {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  position: relative;
-}
-
-/* Pairing Gate */
-.gate-wrap {
-  min-height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
 }
 
 .gate-card {
@@ -243,19 +390,14 @@ select:focus {
   padding: 28px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
+  margin-top: 8vh;
 }
 
 .gate-card h1 {
   margin: 0;
-  font-size: 1.45rem;
+  font-size: 1.4rem;
   letter-spacing: -0.02em;
-}
-
-.muted {
-  color: var(--muted);
-  font-size: 0.9rem;
-  line-height: 1.45;
 }
 
 .field {
@@ -265,19 +407,11 @@ select:focus {
 }
 
 .field label {
-  font-size: 0.82rem;
+  font-size: 0.78rem;
   font-weight: 700;
   color: var(--muted);
   text-transform: uppercase;
   letter-spacing: 0.04em;
-}
-
-.code-input {
-  font-family: var(--mono);
-  font-size: 1.35rem;
-  letter-spacing: 0.14em;
-  text-align: center;
-  text-transform: uppercase;
 }
 
 .sas-box {
@@ -302,16 +436,7 @@ select:focus {
   color: var(--accent);
 }
 
-.error-banner {
-  background: var(--red-dim);
-  border: 1px solid rgba(239, 68, 68, 0.5);
-  color: #fecaca;
-  padding: 10px 12px;
-  border-radius: 10px;
-  font-size: 0.88rem;
-}
-
-/* Host Admin Drawer */
+/* Host Controls Drawer */
 .drawer-backdrop {
   position: fixed;
   inset: 0;
@@ -323,7 +448,7 @@ select:focus {
 
 .drawer {
   width: 100%;
-  max-width: 440px;
+  max-width: 430px;
   height: 100%;
   background: var(--surface);
   border-left: 1px solid var(--border);
@@ -346,7 +471,7 @@ select:focus {
   padding: 18px 20px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
 }
 
 .section-card {
@@ -361,7 +486,7 @@ select:focus {
 
 .section-card h3 {
   margin: 0;
-  font-size: 0.92rem;
+  font-size: 0.86rem;
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--muted);
@@ -379,18 +504,9 @@ select:focus {
 }
 
 .qr-box svg {
-  width: 180px;
-  height: 180px;
+  width: 176px;
+  height: 176px;
   display: block;
-}
-
-.pair-code-big {
-  font-family: var(--mono);
-  font-size: 1.75rem;
-  font-weight: 800;
-  letter-spacing: 0.14em;
-  color: var(--accent);
-  text-align: center;
 }
 
 .device-row {
@@ -412,8 +528,10 @@ select:focus {
 }
 
 .device-name {
+  display: flex;
+  align-items: center;
   font-weight: 700;
-  font-size: 0.95rem;
+  font-size: 0.94rem;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -439,7 +557,7 @@ select:focus {
 
 .modal-card {
   width: 100%;
-  max-width: 560px;
+  max-width: 540px;
   max-height: 90vh;
   overflow-y: auto;
   background: var(--surface);
@@ -451,13 +569,21 @@ select:focus {
   gap: 14px;
 }
 
-/* TV Multi-Camera Wall */
-.wall-wrap {
+/* Unified Call Room */
+.call-room {
   height: 100%;
   display: flex;
   flex-direction: column;
   padding: 12px;
-  gap: 12px;
+  gap: 10px;
+}
+
+.call-stage {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
 }
 
 .wall-grid {
@@ -495,13 +621,13 @@ select:focus {
 .wall-filmstrip {
   display: flex;
   gap: 10px;
-  height: 140px;
+  height: 136px;
   overflow-x: auto;
   flex-shrink: 0;
 }
 
 .wall-filmstrip .tile {
-  width: 240px;
+  width: 232px;
   flex-shrink: 0;
 }
 
@@ -514,7 +640,7 @@ select:focus {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 180px;
+  min-height: 160px;
   cursor: pointer;
 }
 
@@ -528,6 +654,20 @@ select:focus {
   height: 100%;
   object-fit: contain;
   background: #000;
+}
+
+.avatar-circle {
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  background: var(--surface-2);
+  border: 2px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.4rem;
+  font-weight: 800;
+  color: var(--accent);
 }
 
 .tile-hud-top {
@@ -556,14 +696,23 @@ select:focus {
 .hud-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   padding: 4px 10px;
   border-radius: 999px;
-  background: rgba(8, 11, 16, 0.82);
+  background: rgba(8, 11, 16, 0.84);
   border: 1px solid rgba(255, 255, 255, 0.14);
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 700;
   pointer-events: auto;
+}
+
+.hud-role-tag {
+  font-size: 0.65rem;
+  color: var(--accent);
+  background: var(--accent-dim);
+  padding: 1px 6px;
+  border-radius: 999px;
+  margin-left: 4px;
 }
 
 .empty-wall {
@@ -579,39 +728,11 @@ select:focus {
   border-radius: 18px;
 }
 
-/* Call View */
-.call-wrap {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  padding: 12px;
-  gap: 12px;
-}
-
-.call-grid {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: 12px;
-}
-
-.call-controls {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 10px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-}
-
+/* Self-view PiP & Status */
 .local-pip {
   position: absolute;
-  right: 22px;
-  bottom: 84px;
+  right: 14px;
+  bottom: 14px;
   width: 210px;
   aspect-ratio: 16 / 9;
   border-radius: 12px;
@@ -625,46 +746,80 @@ select:focus {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  transform: scaleX(-1);
 }
 
-/* Camera Mirror Node */
-.cam-wrap {
-  height: 100%;
+.local-pip-label {
+  position: absolute;
+  left: 8px;
+  bottom: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(8, 11, 16, 0.8);
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.local-status-chip {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(17, 22, 31, 0.9);
+  border: 1px solid var(--border);
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--muted);
+  z-index: 10;
+}
+
+/* Bottom Control Bar */
+.control-bar {
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 16px;
-  gap: 16px;
-}
-
-.cam-preview {
-  position: relative;
-  width: 100%;
-  max-width: 720px;
-  aspect-ratio: 16 / 9;
-  background: #000;
-  border-radius: 16px;
-  overflow: hidden;
-  border: 2px solid var(--border);
-}
-
-.cam-preview video {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.cam-controls {
-  display: flex;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
-  justify-content: center;
-  width: 100%;
-  max-width: 720px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  flex-shrink: 0;
 }
 
+.control-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.control-select {
+  width: auto;
+  max-width: 150px;
+  padding: 8px 10px;
+  font-size: 0.82rem;
+}
+
+.popover {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: 260px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  z-index: 40;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+/* OLED Dim Shield */
 .oled-shield {
   position: fixed;
   inset: 0;
@@ -674,9 +829,10 @@ select:focus {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 18px;
+  gap: 16px;
   padding: 24px;
   text-align: center;
+  cursor: pointer;
 }
 
 .live-indicator {
@@ -695,14 +851,24 @@ select:focus {
   background: var(--red);
 }
 
-@media (max-width: 700px) {
+@media (max-width: 760px) {
+  .home-grid {
+    grid-template-columns: 1fr;
+  }
+  .home-name-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
   .wall-grid.cols-2,
   .wall-grid.cols-3 {
     grid-template-columns: 1fr;
   }
   .local-pip {
-    width: 130px;
-    bottom: 92px;
-    right: 14px;
+    width: 128px;
+    right: 10px;
+    bottom: 10px;
+  }
+  .topbar-title {
+    display: none;
   }
 }

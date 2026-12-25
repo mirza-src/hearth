@@ -18,7 +18,7 @@ import (
 	"github.com/mirza-src/hearth/internal/auth"
 )
 
-func makePairedSession(t *testing.T, mgr *auth.Manager, role auth.Role, name, ip string) (string, string) {
+func genJWK(t *testing.T) (*ecdsa.PrivateKey, auth.RawECDSAP256JWK) {
 	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -28,29 +28,23 @@ func makePairedSession(t *testing.T, mgr *auth.Manager, role auth.Role, name, ip
 	yb := make([]byte, 32)
 	priv.PublicKey.X.FillBytes(xb)
 	priv.PublicKey.Y.FillBytes(yb)
-	jwk := auth.RawECDSAP256JWK{
+	return priv, auth.RawECDSAP256JWK{
 		Kty: "EC", Crv: "P-256",
 		X: base64.RawURLEncoding.EncodeToString(xb),
 		Y: base64.RawURLEncoding.EncodeToString(yb),
 	}
-	if role == auth.RoleHost {
-		dev, tok, err := mgr.CreateHostSession(ip, name, jwk)
-		if err != nil {
-			t.Fatalf("host session: %v", err)
-		}
-		return dev.ID, tok
-	}
-	inv, err := mgr.CreateInvite(role, true, time.Minute)
+}
+
+func makeMemberSession(t *testing.T, mgr *auth.Manager, meetingID, inviteToken, name, ip string) (string, string) {
+	t.Helper()
+	priv, jwk := genJWK(t)
+	dev, _, err := mgr.JoinMeeting(meetingID, name, inviteToken, ip, jwk)
 	if err != nil {
-		t.Fatalf("create invite: %v", err)
-	}
-	dev, err := mgr.RequestPair(inv.QRToken, name, ip, jwk)
-	if err != nil {
-		t.Fatalf("request pair: %v", err)
+		t.Fatalf("JoinMeeting: %v", err)
 	}
 	nonce, err := mgr.IssueChallenge(dev.ID, ip)
 	if err != nil {
-		t.Fatalf("issue challenge: %v", err)
+		t.Fatalf("IssueChallenge: %v", err)
 	}
 	nb, _ := base64.RawURLEncoding.DecodeString(nonce)
 	sum := sha256.Sum256(nb)
@@ -63,27 +57,30 @@ func makePairedSession(t *testing.T, mgr *auth.Manager, role auth.Role, name, ip
 	s.FillBytes(sig[32:64])
 	_, tok, err := mgr.VerifyChallenge(dev.ID, ip, nonce, base64.RawURLEncoding.EncodeToString(sig))
 	if err != nil {
-		t.Fatalf("verify: %v", err)
+		t.Fatalf("VerifyChallenge: %v", err)
 	}
 	return dev.ID, tok
 }
 
-func TestRoleVisibilityAndRelayACLs(t *testing.T) {
-	if CanSee(auth.RoleCamera, auth.RoleCamera) {
-		t.Fatal("camera must NOT see another camera")
+func TestMeetingVisibilityAndRelayACLs(t *testing.T) {
+	if CanSee("room-a", "room-b") {
+		t.Fatal("peers in different meetings must NOT see each other")
 	}
-	if CanRelay(auth.RoleCamera, auth.RoleCamera, "sdp-offer") {
-		t.Fatal("camera must NOT relay to another camera")
+	if !CanSee("room-a", "room-a") {
+		t.Fatal("peers in the same meeting must see each other")
 	}
-	if !CanSee(auth.RoleHost, auth.RoleCamera) {
-		t.Fatal("host must see camera")
+	if CanRelay("room-a", "room-b", "sdp-offer") {
+		t.Fatal("must NOT relay across meetings")
 	}
-	if CanRelay(auth.RoleHost, auth.RoleCamera, "arbitrary-evil-type") {
+	if CanRelay("room-a", "room-a", "arbitrary-evil-type") {
 		t.Fatal("unknown relay subtype must be rejected")
+	}
+	if !CanRelay("room-a", "room-a", "ice-candidate") {
+		t.Fatal("expected valid same-meeting relay")
 	}
 }
 
-func TestHubAuthCameraIsolationAndPanic(t *testing.T) {
+func TestHubMeetingIsolationAndEndMeeting(t *testing.T) {
 	mgr, err := auth.NewManager()
 	if err != nil {
 		t.Fatalf("auth.NewManager: %v", err)
@@ -113,10 +110,19 @@ func TestHubAuthCameraIsolationAndPanic(t *testing.T) {
 		t.Fatal("expected bogus auth socket to close")
 	}
 
-	// Host and two cameras connect from 127.0.0.1 (same IP as httptest client).
-	hostID, hostTok := makePairedSession(t, mgr, auth.RoleHost, "Host TV", "127.0.0.1")
-	cam1ID, cam1Tok := makePairedSession(t, mgr, auth.RoleCamera, "Cam 1", "127.0.0.1")
-	cam2ID, cam2Tok := makePairedSession(t, mgr, auth.RoleCamera, "Cam 2", "127.0.0.1")
+	// Create two separate meetings.
+	_, hostAJWK := genJWK(t)
+	mtgA, _, hostA, hostATok, err := mgr.CreateMeeting("Room A", "Alice", auth.AccessModeOpen, "127.0.0.1", hostAJWK)
+	if err != nil {
+		t.Fatalf("CreateMeeting A: %v", err)
+	}
+	memAID, memATok := makeMemberSession(t, mgr, mtgA.ID, mtgA.InviteToken, "Bob", "127.0.0.1")
+
+	_, hostBJWK := genJWK(t)
+	mtgB, _, hostB, hostBTok, err := mgr.CreateMeeting("Room B", "Carol", auth.AccessModeOpen, "127.0.0.1", hostBJWK)
+	if err != nil {
+		t.Fatalf("CreateMeeting B: %v", err)
+	}
 
 	dialAuthed := func(tok string) (*websocket.Conn, OutboundMessage) {
 		c, _, err := websocket.Dial(ctx, wsURL, nil)
@@ -135,63 +141,69 @@ func TestHubAuthCameraIsolationAndPanic(t *testing.T) {
 		if err := json.Unmarshal(data, &out); err != nil {
 			t.Fatalf("unmarshal welcome: %v", err)
 		}
-		if out.Type != "welcome" {
-			t.Fatalf("expected welcome, got %s", out.Type)
+		if out.Type != "welcome" || out.Meeting == nil {
+			t.Fatalf("expected welcome with meeting summary, got %+v", out)
 		}
 		return c, out
 	}
 
-	hostConn, _ := dialAuthed(hostTok)
-	defer hostConn.CloseNow()
-
-	cam1Conn, cam1Welcome := dialAuthed(cam1Tok)
-	defer cam1Conn.CloseNow()
-	if len(cam1Welcome.Peers) != 1 || cam1Welcome.Peers[0].ID != hostID {
-		t.Fatalf("expected cam1 to see only host, got %+v", cam1Welcome.Peers)
+	hostAConn, hostAWelcome := dialAuthed(hostATok)
+	defer hostAConn.CloseNow()
+	if hostAWelcome.Meeting.ID != mtgA.ID || len(hostAWelcome.Peers) != 0 {
+		t.Fatalf("unexpected hostA welcome: %+v", hostAWelcome)
 	}
 
-	cam2Conn, cam2Welcome := dialAuthed(cam2Tok)
-	defer cam2Conn.CloseNow()
-	// Cam2 must only see host, NOT cam1!
-	if len(cam2Welcome.Peers) != 1 || cam2Welcome.Peers[0].ID != hostID {
-		t.Fatalf("expected cam2 to see only host (isolated from cam1), got %+v", cam2Welcome.Peers)
+	memAConn, memAWelcome := dialAuthed(memATok)
+	defer memAConn.CloseNow()
+	if len(memAWelcome.Peers) != 1 || memAWelcome.Peers[0].ID != hostA.ID {
+		t.Fatalf("expected memA to see hostA, got %+v", memAWelcome.Peers)
 	}
 
-	// Cam1 tries to relay to Cam2 -> must get error.
-	relayBytes, _ := json.Marshal(InboundMessage{
+	hostBConn, hostBWelcome := dialAuthed(hostBTok)
+	defer hostBConn.CloseNow()
+	if hostBWelcome.Meeting.ID != mtgB.ID || len(hostBWelcome.Peers) != 0 {
+		t.Fatalf("expected hostB isolated from Room A, got %+v", hostBWelcome)
+	}
+
+	if hub.OnlineCountForMeeting(mtgA.ID) != 2 || hub.OnlineCountForMeeting(mtgB.ID) != 1 {
+		t.Fatalf("unexpected online counts: A=%d B=%d", hub.OnlineCountForMeeting(mtgA.ID), hub.OnlineCountForMeeting(mtgB.ID))
+	}
+
+	// Cross-meeting relay must be rejected.
+	crossRelay, _ := json.Marshal(InboundMessage{
 		Type:    "relay",
-		To:      cam2ID,
+		To:      hostB.ID,
 		Subtype: "sdp-offer",
 		Payload: json.RawMessage(`{"sdp":"x"}`),
 	})
-	if err := cam1Conn.Write(ctx, websocket.MessageText, relayBytes); err != nil {
-		t.Fatalf("cam1 relay write: %v", err)
+	if err := memAConn.Write(ctx, websocket.MessageText, crossRelay); err != nil {
+		t.Fatalf("cross relay write: %v", err)
 	}
-	_, errData, err := cam1Conn.Read(ctx)
+	_, errData, err := memAConn.Read(ctx)
 	if err != nil {
-		t.Fatalf("cam1 read error: %v", err)
+		t.Fatalf("memA read error: %v", err)
 	}
 	var errMsg OutboundMessage
 	_ = json.Unmarshal(errData, &errMsg)
 	if errMsg.Type != "error" {
-		t.Fatalf("expected ACL error on cam1->cam2 relay, got %+v", errMsg)
+		t.Fatalf("expected error on cross-meeting relay, got %+v", errMsg)
 	}
 
-	// Cam1 relays to Host -> Host receives it with server-stamped From = cam1ID.
+	// Same-meeting relay succeeds with server-stamped From.
 	okRelay, _ := json.Marshal(InboundMessage{
 		Type:    "relay",
-		To:      hostID,
+		To:      hostA.ID,
 		Subtype: "e2ee-key-offer",
 		Payload: json.RawMessage(`{"k":"v"}`),
 	})
-	if err := cam1Conn.Write(ctx, websocket.MessageText, okRelay); err != nil {
-		t.Fatalf("cam1->host write: %v", err)
+	if err := memAConn.Write(ctx, websocket.MessageText, okRelay); err != nil {
+		t.Fatalf("memA->hostA write: %v", err)
 	}
 	var gotRelay OutboundMessage
 	for {
-		_, d, err := hostConn.Read(ctx)
+		_, d, err := hostAConn.Read(ctx)
 		if err != nil {
-			t.Fatalf("host read: %v", err)
+			t.Fatalf("hostA read: %v", err)
 		}
 		var m OutboundMessage
 		_ = json.Unmarshal(d, &m)
@@ -200,14 +212,13 @@ func TestHubAuthCameraIsolationAndPanic(t *testing.T) {
 			break
 		}
 	}
-	if gotRelay.From != cam1ID || gotRelay.Subtype != "e2ee-key-offer" {
+	if gotRelay.From != memAID || gotRelay.Subtype != "e2ee-key-offer" {
 		t.Fatalf("unexpected relayed message: %+v", gotRelay)
 	}
 
-	// Panic disconnect closes camera sockets with revoked notification.
-	mgr.PanicRevokeAll()
-	hub.DisconnectAllNonHost()
-	_, revData, err := cam1Conn.Read(ctx)
+	// DisconnectMeeting sends revoked to Room A only.
+	hub.DisconnectMeeting(mtgA.ID)
+	_, revData, err := memAConn.Read(ctx)
 	if err != nil {
 		t.Fatalf("expected revoked message before close, got err: %v", err)
 	}
@@ -215,5 +226,138 @@ func TestHubAuthCameraIsolationAndPanic(t *testing.T) {
 	_ = json.Unmarshal(revData, &revMsg)
 	if revMsg.Type != "revoked" {
 		t.Fatalf("expected revoked, got %+v", revMsg)
+	}
+}
+
+func TestHostDisconnectEndsMeetingAndReplacementDoesNot(t *testing.T) {
+	mgr, err := auth.NewManager()
+	if err != nil {
+		t.Fatalf("auth.NewManager: %v", err)
+	}
+	hub := NewHub(mgr, true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		hub.ServeWS(r.Context(), conn, r.RemoteAddr)
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	dialAuthed := func(tok string) *websocket.Conn {
+		c, _, err := websocket.Dial(ctx, wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial authed: %v", err)
+		}
+		b, _ := json.Marshal(InboundMessage{Type: "auth", Token: tok})
+		if err := c.Write(ctx, websocket.MessageText, b); err != nil {
+			t.Fatalf("send auth: %v", err)
+		}
+		_, data, err := c.Read(ctx)
+		if err != nil {
+			t.Fatalf("read welcome: %v", err)
+		}
+		var out OutboundMessage
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatalf("unmarshal welcome: %v", err)
+		}
+		if out.Type != "welcome" {
+			t.Fatalf("expected welcome, got %+v", out)
+		}
+		return c
+	}
+
+	// Create two meetings: A and B.
+	_, hostAJWK := genJWK(t)
+	mtgA, _, _, hostATok, err := mgr.CreateMeeting("Room A", "Alice", auth.AccessModeOpen, "127.0.0.1", hostAJWK)
+	if err != nil {
+		t.Fatalf("CreateMeeting A: %v", err)
+	}
+	_, memATok := makeMemberSession(t, mgr, mtgA.ID, mtgA.InviteToken, "Bob", "127.0.0.1")
+
+	_, hostBJWK := genJWK(t)
+	mtgB, _, _, hostBTok, err := mgr.CreateMeeting("Room B", "Carol", auth.AccessModeOpen, "127.0.0.1", hostBJWK)
+	if err != nil {
+		t.Fatalf("CreateMeeting B: %v", err)
+	}
+	_, memBTok := makeMemberSession(t, mgr, mtgB.ID, mtgB.InviteToken, "Dave", "127.0.0.1")
+
+	hostAConn := dialAuthed(hostATok)
+	memAConn := dialAuthed(memATok)
+	defer memAConn.CloseNow()
+
+	hostBConn1 := dialAuthed(hostBTok)
+	defer hostBConn1.CloseNow()
+	memBConn := dialAuthed(memBTok)
+	defer memBConn.CloseNow()
+
+	// Replacing hostB's socket must NOT end meeting B.
+	hostBConn2 := dialAuthed(hostBTok)
+	defer hostBConn2.CloseNow()
+	// Give the replaced socket's deferred removeClient time to run.
+	time.Sleep(100 * time.Millisecond)
+
+	if _, _, ok := mgr.GetMeeting(mtgB.ID); !ok {
+		t.Fatal("host socket replacement must NOT end meeting B")
+	}
+	if hub.OnlineCountForMeeting(mtgB.ID) != 2 {
+		t.Fatalf("expected 2 online in meeting B after host replacement, got %d", hub.OnlineCountForMeeting(mtgB.ID))
+	}
+
+	// Closing hostA's socket ends meeting A and disconnects memA with reason "host-left".
+	_ = hostAConn.Close(websocket.StatusNormalClosure, "host leaving")
+
+	var revMsg OutboundMessage
+	for {
+		_, data, err := memAConn.Read(ctx)
+		if err != nil {
+			t.Fatalf("expected revoked(host-left) for memA before close, got err: %v", err)
+		}
+		var m OutboundMessage
+		if err := json.Unmarshal(data, &m); err != nil {
+			t.Fatalf("unmarshal memA msg: %v", err)
+		}
+		if m.Type == "revoked" {
+			revMsg = m
+			break
+		}
+	}
+	if revMsg.Reason != "host-left" {
+		t.Fatalf("expected reason host-left, got %+v", revMsg)
+	}
+	if _, _, ok := mgr.GetMeeting(mtgA.ID); ok {
+		t.Fatal("expected meeting A to be removed from auth.Manager after host disconnect")
+	}
+
+	// Meeting B must be completely unaffected.
+	if _, _, ok := mgr.GetMeeting(mtgB.ID); !ok {
+		t.Fatal("unrelated meeting B must remain active when meeting A's host disconnects")
+	}
+	if err := memBConn.Write(ctx, websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
+		t.Fatalf("memB write ping: %v", err)
+	}
+	gotPong := false
+	for {
+		_, data, err := memBConn.Read(ctx)
+		if err != nil {
+			t.Fatalf("memB read pong: %v", err)
+		}
+		var m OutboundMessage
+		_ = json.Unmarshal(data, &m)
+		if m.Type == "revoked" {
+			t.Fatalf("memB in unrelated meeting B must not be revoked: %+v", m)
+		}
+		if m.Type == "pong" {
+			gotPong = true
+			break
+		}
+	}
+	if !gotPong {
+		t.Fatal("expected pong from memB")
 	}
 }

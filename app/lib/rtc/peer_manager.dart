@@ -10,6 +10,12 @@ import '../crypto/identity.dart';
 import '../net/models.dart';
 import '../net/signaling_client.dart';
 
+class MediaAvailability {
+  const MediaAvailability({required this.hasCamera, required this.hasMic});
+  final bool hasCamera;
+  final bool hasMic;
+}
+
 class ManagedPeerState {
   ManagedPeerState({
     required this.info,
@@ -37,40 +43,73 @@ class ManagedPeerState {
   int sendKeyId = 0;
   int recvKeyId = 0;
   bool e2eeReady = false;
-  bool intercomActive = false;
   bool hasRemoteVideo = false;
+  bool locallyMuted = false;
   List<String> sas = const [];
   String sasHex = '';
   String connectionState = 'new';
 }
 
-/// Zero-STUN local-LAN WebRTC manager using signed ECDH P-384 + native C++ AES-GCM FrameCryptor.
+/// WebRTC peer manager using signed ECDH P-384 + native C++ AES-GCM FrameCryptor.
+/// Supports independent camera/mic/screen tracks, zero-camera/zero-mic environments,
+/// and optional ICE servers from `api/config` (defaulting to none for pure LAN).
 class HearthPeerManager extends ChangeNotifier {
   HearthPeerManager({
     required this.selfInfo,
     required this.identity,
     required this.signaling,
     required QualityProfile quality,
-  }) : _quality = quality;
+    List<String> iceServers = const <String>[],
+  })  : _quality = quality,
+        _iceServers = iceServers;
 
   final PeerInfo selfInfo;
   final HearthIdentity identity;
   final SignalingClient signaling;
+  final List<String> _iceServers;
   QualityProfile _quality;
 
   final Map<String, ManagedPeerState> _peers = <String, ManagedPeerState>{};
-  MediaStream? localStream;
   final RTCVideoRenderer localRenderer = RTCVideoRenderer();
   bool _localRendererInitialized = false;
   bool _destroyed = false;
 
+  MediaStream? _cameraStream;
+  MediaStream? _micStream;
+  MediaStream? _screenStream;
+  bool _frontCamera = true;
+
+  bool videoOn = false;
+  bool audioOn = false;
+  bool screenOn = false;
+  bool hasCamera = true;
+  bool hasMic = true;
+  String? mediaError;
+
   List<ManagedPeerState> get peers => _peers.values.toList(growable: false);
   QualityProfile get quality => _quality;
+  bool get frontCamera => _frontCamera;
+  bool get hasLocalVideo => videoOn || screenOn;
 
   Future<void> initLocalRenderer() async {
     if (!_localRendererInitialized) {
       await localRenderer.initialize();
       _localRendererInitialized = true;
+    }
+  }
+
+  /// Safely enumerates devices so Hearth works cleanly with zero camera / zero mic.
+  Future<MediaAvailability> checkAvailableDevices() async {
+    try {
+      final devices = await navigator.mediaDevices.enumerateDevices();
+      final cam = devices.any((d) => d.kind == 'videoinput');
+      final mic = devices.any((d) => d.kind == 'audioinput');
+      hasCamera = cam;
+      hasMic = mic;
+      notifyListeners();
+      return MediaAvailability(hasCamera: cam, hasMic: mic);
+    } catch (_) {
+      return MediaAvailability(hasCamera: hasCamera, hasMic: hasMic);
     }
   }
 
@@ -111,6 +150,17 @@ class HearthPeerManager extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setPeerMuted(String peerId, bool muted) {
+    final st = _peers[peerId];
+    if (st == null) return;
+    st.locallyMuted = muted;
+    final tracks = st.remoteStream?.getAudioTracks() ?? const <MediaStreamTrack>[];
+    for (final t in tracks) {
+      t.enabled = !muted;
+    }
+    notifyListeners();
+  }
+
   Future<void> _disposePeer(ManagedPeerState st) async {
     st.ratchetTimer?.cancel();
     for (final fc in st.cryptors) {
@@ -123,101 +173,217 @@ class HearthPeerManager extends ChangeNotifier {
     await st.renderer.dispose().catchError((_) {});
   }
 
-  Future<void> startLocalMedia({
-    required bool frontCamera,
-    bool video = true,
-    bool audio = true,
-  }) async {
-    await initLocalRenderer();
-    await stopLocalMedia();
-    final constraints = <String, dynamic>{
-      'audio': audio
-          ? <String, dynamic>{
-              'echoCancellation': true,
-              'noiseSuppression': true,
-              'autoGainControl': true,
-            }
-          : false,
-      'video': video
-          ? <String, dynamic>{
-              'facingMode': frontCamera ? 'user' : 'environment',
-              'width': <String, dynamic>{'ideal': _quality.width},
-              'height': <String, dynamic>{'ideal': _quality.height},
-              'frameRate': <String, dynamic>{'ideal': _quality.fps},
-            }
-          : false,
-    };
-    final stream = await navigator.mediaDevices.getUserMedia(constraints);
-    localStream = stream;
-    localRenderer.srcObject = stream;
-    signaling.sendStatusUpdate(streaming: true);
-    await _syncAllLocalTracks();
-    notifyListeners();
+  /// Independently toggles camera (video-only) without affecting audio or screen share.
+  Future<void> toggleCamera() async {
+    mediaError = null;
+    if (videoOn) {
+      await _stopCameraStream();
+      videoOn = false;
+      _updateLocalPreview();
+      _sendMediaStatus();
+      await _syncAllLocalTracks();
+      notifyListeners();
+      return;
+    }
+    final avail = await checkAvailableDevices();
+    if (!avail.hasCamera) {
+      mediaError = 'No camera detected on this device.';
+      notifyListeners();
+      return;
+    }
+    try {
+      await initLocalRenderer();
+      if (screenOn) {
+        await _stopScreenStream();
+        screenOn = false;
+      }
+      final stream = await navigator.mediaDevices.getUserMedia({
+        'audio': false,
+        'video': {
+          'facingMode': _frontCamera ? 'user' : 'environment',
+          'width': {'ideal': _quality.width},
+          'height': {'ideal': _quality.height},
+          'frameRate': {'ideal': _quality.fps},
+        },
+      });
+      _cameraStream = stream;
+      videoOn = true;
+      _updateLocalPreview();
+      _sendMediaStatus();
+      await _syncAllLocalTracks();
+      notifyListeners();
+    } catch (e) {
+      mediaError = 'Camera unavailable: $e';
+      notifyListeners();
+    }
   }
 
-  Future<void> stopLocalMedia() async {
-    final prev = localStream;
-    localStream = null;
-    if (_localRendererInitialized) {
-      localRenderer.srcObject = null;
+  /// Independently toggles microphone (audio-only) without affecting video.
+  Future<void> toggleMic() async {
+    mediaError = null;
+    if (audioOn) {
+      await _stopMicStream();
+      audioOn = false;
+      _sendMediaStatus();
+      await _syncAllLocalTracks();
+      notifyListeners();
+      return;
     }
-    if (prev != null) {
-      for (final track in prev.getTracks()) {
-        await track.stop();
+    final avail = await checkAvailableDevices();
+    if (!avail.hasMic) {
+      mediaError = 'No microphone detected on this device.';
+      notifyListeners();
+      return;
+    }
+    try {
+      final stream = await navigator.mediaDevices.getUserMedia({
+        'audio': {
+          'echoCancellation': true,
+          'noiseSuppression': true,
+          'autoGainControl': true,
+        },
+        'video': false,
+      });
+      _micStream = stream;
+      audioOn = true;
+      _sendMediaStatus();
+      await _syncAllLocalTracks();
+      notifyListeners();
+    } catch (e) {
+      mediaError = 'Microphone unavailable: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> toggleScreenShare() async {
+    mediaError = null;
+    if (screenOn) {
+      await _stopScreenStream();
+      screenOn = false;
+      _updateLocalPreview();
+      _sendMediaStatus();
+      await _syncAllLocalTracks();
+      notifyListeners();
+      return;
+    }
+    try {
+      await initLocalRenderer();
+      final stream = await navigator.mediaDevices.getDisplayMedia({
+        'video': true,
+        'audio': false,
+      });
+      final tracks = stream.getVideoTracks();
+      if (tracks.isNotEmpty) {
+        tracks.first.onEnded = () {
+          if (!_destroyed && screenOn) {
+            unawaited(toggleScreenShare());
+          }
+        };
       }
-      await prev.dispose();
+      if (videoOn) {
+        await _stopCameraStream();
+        videoOn = false;
+      }
+      _screenStream = stream;
+      screenOn = true;
+      _updateLocalPreview();
+      _sendMediaStatus();
+      await _syncAllLocalTracks();
+      notifyListeners();
+    } catch (e) {
+      mediaError = 'Screen share failed: $e';
+      notifyListeners();
     }
-    signaling.sendStatusUpdate(streaming: false);
-    await _syncAllLocalTracks();
-    notifyListeners();
   }
 
   Future<void> switchCamera() async {
-    final tracks = localStream?.getVideoTracks() ?? const [];
+    final tracks = _cameraStream?.getVideoTracks() ?? const [];
     if (tracks.isEmpty) return;
     await Helper.switchCamera(tracks.first);
-  }
-
-  void setMicEnabled(bool enabled) {
-    for (final t in localStream?.getAudioTracks() ?? const []) {
-      t.enabled = enabled;
-    }
-  }
-
-  void setCameraEnabled(bool enabled) {
-    for (final t in localStream?.getVideoTracks() ?? const []) {
-      t.enabled = enabled;
-    }
+    _frontCamera = !_frontCamera;
+    notifyListeners();
   }
 
   Future<void> setQuality(QualityProfile next) async {
     _quality = next;
     notifyListeners();
+    if (videoOn) {
+      await _stopCameraStream();
+      videoOn = false;
+      await toggleCamera();
+    }
   }
 
-  Future<void> setIntercom(String peerId, bool active) async {
-    final st = _peers[peerId];
-    if (st == null) return;
-    st.intercomActive = active;
-    signaling.sendRelay(peerId, active ? 'intercom-request' : 'intercom-stop', {
-      'at': DateTime.now().millisecondsSinceEpoch,
-    });
-    if (st.pc != null && st.e2eeReady) {
-      await _syncLocalTracks(st);
-      await _renegotiateIfNeeded(st);
-    }
+  Future<void> stopAllLocalMedia() async {
+    await _stopCameraStream();
+    await _stopMicStream();
+    await _stopScreenStream();
+    videoOn = false;
+    audioOn = false;
+    screenOn = false;
+    _updateLocalPreview();
+    _sendMediaStatus();
+    await _syncAllLocalTracks();
     notifyListeners();
   }
 
-  bool _shouldPublishTo(ManagedPeerState st) {
-    if (localStream == null) return false;
-    if (selfInfo.role == DeviceRole.camera) {
-      return st.info.role != DeviceRole.camera;
+  Future<void> _stopCameraStream() async {
+    final prev = _cameraStream;
+    _cameraStream = null;
+    if (prev != null) {
+      for (final t in prev.getTracks()) {
+        await t.stop();
+      }
+      await prev.dispose();
     }
-    if (selfInfo.role == DeviceRole.caller) {
-      return st.info.role != DeviceRole.camera || st.intercomActive;
+  }
+
+  Future<void> _stopMicStream() async {
+    final prev = _micStream;
+    _micStream = null;
+    if (prev != null) {
+      for (final t in prev.getTracks()) {
+        await t.stop();
+      }
+      await prev.dispose();
     }
-    return st.info.role == DeviceRole.caller || st.intercomActive;
+  }
+
+  Future<void> _stopScreenStream() async {
+    final prev = _screenStream;
+    _screenStream = null;
+    if (prev != null) {
+      for (final t in prev.getTracks()) {
+        await t.stop();
+      }
+      await prev.dispose();
+    }
+  }
+
+  void _updateLocalPreview() {
+    if (!_localRendererInitialized) return;
+    localRenderer.srcObject = _screenStream ?? _cameraStream;
+  }
+
+  void _sendMediaStatus() {
+    signaling.sendStatusUpdate(
+      videoOn: videoOn,
+      audioOn: audioOn,
+      screenOn: screenOn,
+    );
+  }
+
+  MediaStreamTrack? _activeVideoTrack() {
+    final screenTracks = _screenStream?.getVideoTracks() ?? const [];
+    if (screenTracks.isNotEmpty) return screenTracks.first;
+    final camTracks = _cameraStream?.getVideoTracks() ?? const [];
+    if (camTracks.isNotEmpty) return camTracks.first;
+    return null;
+  }
+
+  MediaStreamTrack? _activeAudioTrack() {
+    final tracks = _micStream?.getAudioTracks() ?? const [];
+    return tracks.isNotEmpty ? tracks.first : null;
   }
 
   Future<void> _initiateE2ee(ManagedPeerState st) async {
@@ -373,16 +539,6 @@ class HearthPeerManager extends ChangeNotifier {
           st.pendingIce.add(ice);
         }
         break;
-
-      case 'intercom-request':
-        st.intercomActive = true;
-        notifyListeners();
-        break;
-
-      case 'intercom-stop':
-        st.intercomActive = false;
-        notifyListeners();
-        break;
     }
   }
 
@@ -435,9 +591,12 @@ class HearthPeerManager extends ChangeNotifier {
   Future<RTCPeerConnection> _ensurePeerConnection(ManagedPeerState st) async {
     if (st.pc != null) return st.pc!;
 
-    // ZERO external STUN/TURN servers — strictly local LAN host candidates only.
+    final iceConfig = _iceServers
+        .where((u) => u.trim().isNotEmpty)
+        .map((u) => <String, dynamic>{'urls': u.trim()})
+        .toList(growable: false);
     final config = <String, dynamic>{
-      'iceServers': const <Map<String, dynamic>>[],
+      'iceServers': iceConfig,
       'sdpSemantics': 'unified-plan',
     };
     final peerConn = await createPeerConnection(config);
@@ -466,6 +625,9 @@ class HearthPeerManager extends ChangeNotifier {
       }
       if (event.track.kind == 'video') {
         st.hasRemoteVideo = true;
+      }
+      if (event.track.kind == 'audio' && st.locallyMuted) {
+        event.track.enabled = false;
       }
       event.track.onUnMute = () {
         if (event.track.kind == 'video') st.hasRemoteVideo = true;
@@ -506,9 +668,7 @@ class HearthPeerManager extends ChangeNotifier {
       await fc.setEnabled(true);
       await fc.setKeyIndex(st.sendKeyId % 16);
       st.cryptors.add(fc);
-    } catch (_) {
-      // Surface via connection/E2EE status if unsupported on a platform build.
-    }
+    } catch (_) {}
   }
 
   Future<void> _attachReceiverCryptor(ManagedPeerState st, RTCRtpReceiver receiver) async {
@@ -540,20 +700,12 @@ class HearthPeerManager extends ChangeNotifier {
     final peerConn = st.pc;
     if (peerConn == null) return;
     final transceivers = await peerConn.getTransceivers();
-    if (!_shouldPublishTo(st) || localStream == null) {
-      for (final t in transceivers) {
-        if (t.sender.track != null) {
-          await t.sender.replaceTrack(null);
-        }
-      }
-      return;
-    }
 
-    for (final kind in const ['video', 'audio']) {
-      final tracks = kind == 'video'
-          ? localStream!.getVideoTracks()
-          : localStream!.getAudioTracks();
-      final track = tracks.isNotEmpty ? tracks.first : null;
+    final vTrack = _activeVideoTrack();
+    final aTrack = _activeAudioTrack();
+    for (final entry in <String, MediaStreamTrack?>{'video': vTrack, 'audio': aTrack}.entries) {
+      final kind = entry.key;
+      final track = entry.value;
       final tx = transceivers.cast<RTCRtpTransceiver?>().firstWhere(
             (t) => t != null && t.receiver.track?.kind == kind,
             orElse: () => null,
@@ -619,7 +771,7 @@ class HearthPeerManager extends ChangeNotifier {
       unawaited(_disposePeer(st));
     }
     _peers.clear();
-    unawaited(stopLocalMedia());
+    unawaited(stopAllLocalMedia());
     if (_localRendererInitialized) {
       unawaited(localRenderer.dispose());
     }

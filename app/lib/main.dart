@@ -3,14 +3,13 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import 'crypto/identity.dart';
+import 'net/deep_link.dart';
 import 'net/models.dart';
 import 'net/signaling_client.dart';
 import 'rtc/peer_manager.dart';
-import 'ui/call_screen.dart';
-import 'ui/camera_node_screen.dart';
-import 'ui/connect_screen.dart';
+import 'ui/call_room_screen.dart';
+import 'ui/home_screen.dart';
 import 'ui/theme.dart';
-import 'ui/wall_screen.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -43,14 +42,38 @@ class _HearthRootState extends State<HearthRoot> {
   ConnectedSession? _session;
   SignalingClient? _signaling;
   HearthPeerManager? _peerManager;
-  ViewMode _mode = ViewMode.wall;
+  MeetingSummary? _meeting;
+  String _joinUrl = '';
+  List<PeerInfo> _participants = const <PeerInfo>[];
+  int _pendingCount = 0;
   String? _notice;
+  DeepLinkService? _deepLinks;
+  StreamSubscription<String>? _deepLinkSub;
+  String? _pendingDeepLink;
 
   @override
   void initState() {
     super.initState();
     HearthIdentity.generate().then((id) {
       if (mounted) setState(() => _identity = id);
+    });
+    final dl = DeepLinkService();
+    _deepLinks = dl;
+    _deepLinkSub = dl.links.listen(_handleIncomingDeepLink);
+    unawaited(dl.getInitialLink().then((link) {
+      if (link != null && link.isNotEmpty) {
+        _handleIncomingDeepLink(link);
+      }
+    }));
+  }
+
+  void _handleIncomingDeepLink(String link) {
+    if (!mounted) return;
+    setState(() {
+      _pendingDeepLink = link;
+      if (_session != null) {
+        _notice = 'Deep link received. Leave the current meeting to join it.';
+      }
     });
   }
 
@@ -64,17 +87,17 @@ class _HearthRootState extends State<HearthRoot> {
       identity: identity,
       signaling: sig,
       quality: kQualityProfiles[1],
+      iceServers: session.iceServers,
     );
-
-    final initialMode = session.self.role == DeviceRole.camera
-        ? ViewMode.camera
-        : (session.self.role == DeviceRole.caller ? ViewMode.call : ViewMode.wall);
 
     setState(() {
       _session = session;
       _signaling = sig;
       _peerManager = pm;
-      _mode = initialMode;
+      _meeting = session.meeting;
+      _joinUrl = session.joinUrl;
+      _participants = [session.self];
+      _pendingCount = 0;
       _notice = null;
     });
 
@@ -82,24 +105,101 @@ class _HearthRootState extends State<HearthRoot> {
       await sig.connect(
         baseUri: session.baseUri,
         pinnedCertDer: session.pinnedCertDer,
+        wsUrl: session.wsUrl,
         token: session.token,
         callbacks: SignalingCallbacks(
-          onWelcome: (_, peers, _) {
+          onWelcome: (self, peers, meeting, _) {
+            if (mounted) {
+              setState(() {
+                if (meeting != null) _meeting = meeting;
+                _participants = [self, ...peers];
+              });
+            }
             for (final p in peers) {
               unawaited(pm.addPeer(p));
             }
           },
-          onPeerJoined: (p) => unawaited(pm.addPeer(p)),
-          onPeerLeft: (id) => unawaited(pm.removePeer(id)),
-          onPeerUpdated: (p) => pm.updatePeer(p),
+          onPeerJoined: (p) {
+            unawaited(pm.addPeer(p));
+            if (mounted) {
+              setState(() {
+                _participants = [
+                  ..._participants.where((x) => x.id != p.id),
+                  p,
+                ];
+              });
+            }
+          },
+          onPeerLeft: (id) {
+            unawaited(pm.removePeer(id));
+            if (mounted) {
+              setState(() {
+                _participants = _participants.where((x) => x.id != id).toList();
+              });
+            }
+          },
+          onPeerUpdated: (p) {
+            pm.updatePeer(p);
+            if (mounted) {
+              setState(() {
+                _participants = _participants.map((x) => x.id == p.id ? p : x).toList();
+              });
+            }
+          },
           onRelay: (from, subtype, payload) => unawaited(pm.handleRelay(from, subtype, payload)),
-          onRevoked: () => _teardown('This device was revoked by the Host PC. Keys wiped from RAM.'),
+          onHostEvent: (event, data) {
+            if (!mounted) return;
+            if (event == 'join-pending') {
+              setState(() => _pendingCount++);
+            } else if (event == 'participant-list') {
+              final raw = data['participants'] as List<dynamic>? ?? const [];
+              final list = raw
+                  .map((e) => PeerInfo.fromJson(e as Map<String, dynamic>))
+                  .toList(growable: false);
+              setState(() {
+                _participants = list;
+                _pendingCount = list.where((p) => p.status == 'pending').length;
+              });
+            } else if (event == 'meeting-updated') {
+              final mRaw = data['meeting'];
+              if (mRaw is Map<String, dynamic>) {
+                setState(() {
+                  _meeting = MeetingSummary.fromJson(mRaw);
+                  if (data['joinUrl'] is String) {
+                    _joinUrl = data['joinUrl'] as String;
+                  }
+                });
+              }
+            }
+          },
+          onRevoked: (reason) {
+            final msg = switch (reason) {
+              'host-left' => 'The host left and the meeting has ended.',
+              'meeting-ended' => 'The meeting has ended.',
+              _ => 'You were removed from the meeting or it ended.',
+            };
+            _teardown(msg);
+          },
           onClose: (reason) => _teardown(reason),
         ),
       );
     } catch (e) {
       _teardown('Signaling connection failed: $e');
     }
+  }
+
+  Future<void> _endMeeting() async {
+    final session = _session;
+    final meeting = _meeting;
+    if (session != null && meeting != null && session.isHost) {
+      try {
+        await session.api.endMeeting(
+          meetingId: meeting.id,
+          hostToken: session.hostToken!,
+        );
+      } catch (_) {}
+    }
+    _teardown('Meeting ended.');
   }
 
   void _teardown([String? reason]) {
@@ -109,8 +209,15 @@ class _HearthRootState extends State<HearthRoot> {
     _session = null;
     _peerManager = null;
     _signaling = null;
+    _meeting = null;
+    _joinUrl = '';
+    _participants = const <PeerInfo>[];
+    _pendingCount = 0;
+
     if (session != null) {
       unawaited(session.api.logout(session.token).whenComplete(session.api.close));
+      unawaited(session.discovery?.dispose());
+      unawaited(session.hostServer?.stop());
     }
     pm?.dispose();
     sig?.close();
@@ -121,6 +228,8 @@ class _HearthRootState extends State<HearthRoot> {
 
   @override
   void dispose() {
+    _deepLinkSub?.cancel();
+    _deepLinks?.dispose();
     _teardown();
     super.dispose();
   }
@@ -135,79 +244,47 @@ class _HearthRootState extends State<HearthRoot> {
     }
     final session = _session;
     final pm = _peerManager;
-    if (session == null || pm == null) {
-      return ConnectScreen(
+    final meeting = _meeting;
+    if (session == null || pm == null || meeting == null) {
+      return HomeScreen(
         identity: identity,
         notice: _notice,
+        initialJoinLink: _pendingDeepLink,
+        onInitialJoinLinkConsumed: () {
+          if (mounted) {
+            setState(() => _pendingDeepLink = null);
+          }
+        },
         onConnected: _onConnected,
       );
     }
 
-    final isCameraRole = session.self.role == DeviceRole.camera;
-    return Scaffold(
-      appBar: AppBar(
-        backgroundColor: HearthColors.surface,
-        elevation: 0,
-        title: Row(
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(6),
-              child: Image.asset('assets/icon/hearth_icon.png', width: 26, height: 26),
-            ),
-            const SizedBox(width: 8),
-            const Text('Hearth', style: TextStyle(fontWeight: FontWeight.w800)),
-            const SizedBox(width: 8),
-            Text(
-              session.self.role.wire.toUpperCase(),
-              style: const TextStyle(fontSize: 11, color: HearthColors.accent, fontWeight: FontWeight.w700),
-            ),
-          ],
-        ),
-        actions: [
-          if (!isCameraRole) ...[
-            _navChip('TV Wall', ViewMode.wall),
-            _navChip('Call', ViewMode.call),
-            _navChip('Mirror', ViewMode.camera),
-          ],
-          TextButton(
-            onPressed: () => _teardown(),
-            child: const Text('Exit', style: TextStyle(color: HearthColors.muted)),
-          ),
-        ],
-      ),
-      body: _buildBody(session, pm, isCameraRole),
+    return CallRoomScreen(
+      session: session,
+      peerManager: pm,
+      meeting: meeting,
+      joinUrl: _joinUrl,
+      participants: _participants,
+      pendingCount: _pendingCount,
+      onMeetingUpdated: (m, url) {
+        if (mounted) {
+          setState(() {
+            _meeting = m;
+            _joinUrl = url;
+          });
+        }
+      },
+      onParticipantsChanged: () {
+        // Updated reactively via host-event participant-list.
+      },
+      onLeave: () {
+        if (session.isHost) {
+          unawaited(_endMeeting());
+        } else {
+          _teardown();
+        }
+      },
+      onEndMeeting: () => unawaited(_endMeeting()),
     );
-  }
-
-  Widget _navChip(String label, ViewMode target) {
-    final active = _mode == target;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 3),
-      child: TextButton(
-        onPressed: () {
-          setState(() => _mode = target);
-          _signaling?.sendStatusUpdate(mode: target);
-        },
-        style: TextButton.styleFrom(
-          backgroundColor: active ? HearthColors.surface2 : Colors.transparent,
-          foregroundColor: active ? HearthColors.text : HearthColors.muted,
-        ),
-        child: Text(label),
-      ),
-    );
-  }
-
-  Widget _buildBody(ConnectedSession session, HearthPeerManager pm, bool isCameraRole) {
-    if (isCameraRole || _mode == ViewMode.camera) {
-      return CameraNodeScreen(
-        self: session.self,
-        peerManager: pm,
-        onDisconnect: () => _teardown(),
-      );
-    }
-    if (_mode == ViewMode.call) {
-      return CallScreen(peerManager: pm);
-    }
-    return WallScreen(peerManager: pm);
   }
 }

@@ -1,138 +1,144 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CallView } from './components/CallView';
-import { CameraNodeView } from './components/CameraNodeView';
-import { HostAdminDrawer, type HostInfo } from './components/HostAdminDrawer';
-import { PairingGate } from './components/PairingGate';
+import { CallRoom } from './components/CallRoom';
+import { HomeView, type HostJoinPayload, type MemberJoinPayload } from './components/HomeView';
+import { HostControlsDrawer } from './components/HostControlsDrawer';
 import { TrustSetupModal } from './components/TrustSetupModal';
-import { WallView } from './components/WallView';
 import { generateDeviceIdentity, type DeviceIdentity } from './crypto/identity';
-import { stopStream } from './rtc/media';
+import {
+  apiUrl,
+  fetchRuntimeConfig,
+  getDefaultConfig,
+  getInitialWsOverride,
+  resolveWsUrl,
+} from './rtc/config';
+import { isSecureMediaContext } from './rtc/media';
 import { PeerManager } from './rtc/peerManager';
 import { SignalingClient } from './rtc/signaling';
 import {
   QUALITY_PROFILES,
   type ActivePeerState,
+  type MeetingSummary,
   type PeerInfo,
+  type PublicDevice,
   type QualityProfile,
+  type RuntimeConfig,
   type VideoCodecChoice,
-  type ViewMode,
 } from './rtc/types';
 
-function readAndClearFragment(): { hostToken: string; pairToken: string } {
+function readAndClearJoinFragment(): {
+  meetingId: string;
+  inviteToken: string;
+  stayInWeb: boolean;
+} {
+  const searchParams = new URLSearchParams(window.location.search);
+  const stayInWeb = searchParams.get('web') === '1';
   const hash = window.location.hash.replace(/^#/, '');
-  const params = new URLSearchParams(hash);
-  const hostToken = params.get('host') ?? '';
-  const pairToken = params.get('pair') ?? '';
-  if (hash) {
-    // Strip secrets from URL immediately so they never linger in address bar/history.
-    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  const hashParams = new URLSearchParams(hash);
+  const meetingId = (hashParams.get('join') ?? '').trim();
+  const inviteToken = (hashParams.get('t') ?? '').trim();
+  if (meetingId || inviteToken || stayInWeb) {
+    if (stayInWeb) {
+      searchParams.delete('web');
+    }
+    const nextSearch = searchParams.toString();
+    const keepHash = meetingId || inviteToken ? '' : window.location.hash;
+    // Strip invite tokens and web=1 from URL immediately so they do not linger in browser history.
+    window.history.replaceState(
+      null,
+      '',
+      `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${keepHash}`,
+    );
   }
-  return { hostToken, pairToken };
+  return { meetingId, inviteToken, stayInWeb };
 }
 
 export function App() {
-  const initialFrag = useRef(readAndClearFragment());
+  const initialJoin = useRef(readAndClearJoinFragment());
+  const [config, setConfig] = useState<RuntimeConfig>(() => getDefaultConfig());
+  const [wsOverride, setWsOverride] = useState(() => getInitialWsOverride());
+  const [insecureContext] = useState(() => !isSecureMediaContext());
   const [identity, setIdentity] = useState<DeviceIdentity | null>(null);
-  const [hostToken] = useState(initialFrag.current.hostToken);
-  const [pairToken] = useState(initialFrag.current.pairToken);
 
   const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [hostToken, setHostToken] = useState('');
   const [selfInfo, setSelfInfo] = useState<PeerInfo | null>(null);
-  const [mode, setMode] = useState<ViewMode>('wall');
+  const [meeting, setMeeting] = useState<MeetingSummary | null>(null);
+  const [inviteToken, setInviteToken] = useState('');
+  const [joinUrl, setJoinUrl] = useState('');
+  const [participants, setParticipants] = useState<Array<PublicDevice & { online?: boolean }>>([]);
   const [peers, setPeers] = useState<ActivePeerState[]>([]);
-  const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+
   const [quality, setQuality] = useState<QualityProfile>(QUALITY_PROFILES[1]);
   const [codec, setCodec] = useState<VideoCodecChoice>('VP8');
-
-  const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
-  const [hostDevices, setHostDevices] = useState<PeerInfo[]>([]);
-  const [adminOpen, setAdminOpen] = useState(false);
+  const [controlsOpen, setControlsOpen] = useState(false);
   const [trustOpen, setTrustOpen] = useState(false);
   const [notice, setNotice] = useState('');
 
   const signalingRef = useRef<SignalingClient | null>(null);
   const peerMgrRef = useRef<PeerManager | null>(null);
-  const localStreamRef = useRef<MediaStream | null>(null);
-  localStreamRef.current = localStream;
 
-  // Generate fresh RAM-only non-extractable ECDSA P-256 identity on boot.
+  // Fetch runtime server config once on boot.
   useEffect(() => {
-    void generateDeviceIdentity().then(setIdentity);
+    void fetchRuntimeConfig().then(setConfig);
   }, []);
 
-  const refreshHostDevices = useCallback(async () => {
-    if (!hostToken) return;
-    try {
-      const res = await fetch('/api/host/devices', {
-        headers: { 'X-Host-Token': hostToken },
+  // Generate fresh RAM-only non-extractable ECDSA P-256 identity when secure context is available.
+  useEffect(() => {
+    if (insecureContext) return;
+    let cancelled = false;
+    void generateDeviceIdentity()
+      .then((id) => {
+        if (!cancelled) setIdentity(id);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setNotice('Web Crypto initialization failed. Ensure HTTPS or localhost is used.');
+        }
       });
+    return () => {
+      cancelled = true;
+    };
+  }, [insecureContext]);
+
+  const refreshParticipants = useCallback(async () => {
+    if (!hostToken || !meeting?.id) return;
+    try {
+      const res = await fetch(
+        apiUrl(`api/meetings/${encodeURIComponent(meeting.id)}/participants`),
+        {
+          headers: { 'X-Host-Token': hostToken },
+          cache: 'no-store',
+        },
+      );
       if (res.ok) {
-        const data = await res.json();
-        setHostDevices(data.devices ?? []);
+        const data = (await res.json()) as {
+          participants?: Array<PublicDevice & { online?: boolean }>;
+        };
+        setParticipants(Array.isArray(data.participants) ? data.participants : []);
       }
     } catch {
       // Ignore transient errors.
     }
-  }, [hostToken]);
+  }, [hostToken, meeting?.id]);
 
   const teardownSession = useCallback((reason?: string) => {
-    stopStream(localStreamRef.current);
-    setLocalStream(null);
     peerMgrRef.current?.destroy();
     peerMgrRef.current = null;
     signalingRef.current?.close();
     signalingRef.current = null;
     setSessionToken(null);
+    setHostToken('');
     setSelfInfo(null);
+    setMeeting(null);
+    setInviteToken('');
+    setJoinUrl('');
+    setParticipants([]);
     setPeers([]);
+    setControlsOpen(false);
     if (reason) setNotice(reason);
   }, []);
 
-  // Auto-authenticate loopback Host PC session when launched with #host=<token>.
-  useEffect(() => {
-    if (!identity || !hostToken || sessionToken) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const infoRes = await fetch('/api/host/info', {
-          headers: { 'X-Host-Token': hostToken },
-        });
-        if (!infoRes.ok) {
-          setNotice('Host token rejected (must access via loopback https://127.0.0.1).');
-          return;
-        }
-        const info = (await infoRes.json()) as HostInfo;
-        if (!cancelled) setHostInfo(info);
-
-        const sessRes = await fetch('/api/host/session', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Host-Token': hostToken,
-          },
-          body: JSON.stringify({
-            name: 'Host TV Wall',
-            publicKey: identity.publicJwk,
-          }),
-        });
-        if (!sessRes.ok) return;
-        const { token, device } = await sessRes.json();
-        if (!cancelled) {
-          setSessionToken(token);
-          setSelfInfo({ ...device, mode: 'wall', streaming: false });
-          setMode('wall');
-          await refreshHostDevices();
-        }
-      } catch {
-        if (!cancelled) setNotice('Unable to initialize loopback Host session.');
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [identity, hostToken, sessionToken, refreshHostDevices]);
-
-  // Connect WebSocket signaling and PeerManager once authenticated.
+  // Connect WebSocket signaling and PeerManager once authenticated into a meeting.
   useEffect(() => {
     if (!identity || !sessionToken || !selfInfo) return;
 
@@ -144,23 +150,31 @@ export function App() {
       identity,
       signaling: sig,
       quality,
+      iceServers: config.iceServers,
       onChange: (list) => setPeers(list),
     });
     peerMgrRef.current = mgr;
 
-    sig.connect(sessionToken, {
-      onWelcome: (_self, initialPeers) => {
+    const wsUrl = resolveWsUrl(config, wsOverride);
+
+    sig.connect(wsUrl, sessionToken, {
+      onWelcome: (welcomeSelf, initialPeers, welcomeMeeting) => {
+        setSelfInfo(welcomeSelf);
+        if (welcomeMeeting) setMeeting(welcomeMeeting);
         for (const p of initialPeers) {
           void mgr.addPeer(p);
+        }
+        if (hostToken) {
+          void refreshParticipants();
         }
       },
       onPeerJoined: (p) => {
         void mgr.addPeer(p);
-        void refreshHostDevices();
+        if (hostToken) void refreshParticipants();
       },
       onPeerLeft: (peerId) => {
         mgr.removePeer(peerId);
-        void refreshHostDevices();
+        if (hostToken) void refreshParticipants();
       },
       onPeerUpdated: (p) => {
         mgr.updatePeer(p);
@@ -169,18 +183,32 @@ export function App() {
         void mgr.handleRelay(from, subtype, payload);
       },
       onHostEvent: (event, data) => {
-        if (event === 'pair-pending' || event === 'device-list') {
-          void refreshHostDevices();
-          if (event === 'pair-pending' && data) {
-            setAdminOpen(true);
+        if (event === 'join-pending' || event === 'participant-list') {
+          void refreshParticipants();
+          if (event === 'join-pending' && data) {
+            setControlsOpen(true);
+          }
+        } else if (event === 'meeting-updated' && data && typeof data === 'object') {
+          const maybe = data as Partial<MeetingSummary>;
+          if (maybe.id) {
+            setMeeting((cur) => (cur ? { ...cur, ...maybe } : (maybe as MeetingSummary)));
           }
         }
       },
-      onRevoked: () => {
-        teardownSession('This device was revoked by the Host PC. All keys wiped from RAM.');
+      onRevoked: (reason) => {
+        if (reason === 'host-left') {
+          teardownSession('The host left and the meeting has ended.');
+        } else if (reason === 'meeting-ended') {
+          teardownSession('The meeting has ended.');
+        } else {
+          teardownSession('You were removed from the meeting. All session keys wiped from RAM.');
+        }
+      },
+      onError: (errMsg) => {
+        if (errMsg) setNotice(errMsg);
       },
       onClose: () => {
-        teardownSession('Disconnected from local Hearth host.');
+        teardownSession('Disconnected from the meeting.');
       },
     });
 
@@ -190,17 +218,9 @@ export function App() {
       peerMgrRef.current = null;
       signalingRef.current = null;
     };
-  }, [identity, sessionToken, selfInfo?.id]);
+  }, [identity, sessionToken, selfInfo?.id, config, wsOverride]);
 
-  // Sync local media stream into PeerManager.
-  useEffect(() => {
-    const mgr = peerMgrRef.current;
-    if (!mgr) return;
-    void mgr.setLocalStream(localStream);
-    signalingRef.current?.sendStatusUpdate({ streaming: Boolean(localStream) });
-  }, [localStream]);
-
-  // Sync quality & codec.
+  // Sync quality & codec live.
   useEffect(() => {
     void peerMgrRef.current?.setQuality(quality);
   }, [quality]);
@@ -209,11 +229,11 @@ export function App() {
     peerMgrRef.current?.setCodec(codec);
   }, [codec]);
 
-  // Expose minimal read-only telemetry hook for automated E2E inspection (zero keys/secrets).
+  // Minimal read-only telemetry hook for automated E2E inspection (zero keys/secrets).
   useEffect(() => {
     (window as unknown as Record<string, unknown>).__HEARTH_STATS__ = () => ({
       role: selfInfo?.role ?? null,
-      mode,
+      meetingId: meeting?.id ?? null,
       peerCount: peers.length,
       peers: peers.map((p) => ({
         name: p.peer.name,
@@ -229,40 +249,84 @@ export function App() {
         codec: p.telemetry.codec,
       })),
     });
-  }, [selfInfo, mode, peers]);
+  }, [selfInfo, meeting, peers]);
 
-  if (!identity) {
-    return (
-      <div className="gate-wrap">
-        <div className="muted">Generating RAM-only ECDSA P-256 identity…</div>
-      </div>
+  const handleHostCreated = useCallback((payload: HostJoinPayload) => {
+    setNotice('');
+    setHostToken(payload.hostToken);
+    setInviteToken(payload.inviteToken);
+    setJoinUrl(payload.joinUrl);
+    setMeeting(payload.meeting);
+    setSelfInfo(payload.device);
+    setSessionToken(payload.token);
+  }, []);
+
+  const handleMemberJoined = useCallback((payload: MemberJoinPayload) => {
+    setNotice('');
+    setHostToken('');
+    setInviteToken(payload.inviteToken);
+    setJoinUrl('');
+    setMeeting(
+      payload.meeting ?? {
+        id: payload.device.meetingId,
+        title: 'Hearth Meeting',
+        hostName: '',
+        accessMode: 'open',
+        participantCount: 1,
+        createdAt: new Date().toISOString(),
+      },
     );
-  }
+    setSelfInfo(payload.device);
+    setSessionToken(payload.token);
+  }, []);
 
-  if (!sessionToken || !selfInfo) {
+  const handleVideoTrackChange = useCallback(
+    (track: MediaStreamTrack | null, isScreen: boolean) => {
+      void peerMgrRef.current?.setVideoTrack(track);
+      signalingRef.current?.sendStatusUpdate({
+        videoOn: Boolean(track) && !isScreen,
+        screenOn: Boolean(track) && isScreen,
+      });
+    },
+    [],
+  );
+
+  const handleAudioTrackChange = useCallback((track: MediaStreamTrack | null) => {
+    void peerMgrRef.current?.setAudioTrack(track);
+    signalingRef.current?.sendStatusUpdate({
+      audioOn: Boolean(track),
+    });
+  }, []);
+
+  if (!sessionToken || !selfInfo || !meeting) {
     return (
       <>
-        <PairingGate
+        <HomeView
           identity={identity}
-          initialToken={pairToken}
+          insecureContext={insecureContext}
+          config={config}
+          wsOverride={wsOverride}
+          onWsOverrideChange={setWsOverride}
+          initialMeetingId={initialJoin.current.meetingId}
+          initialInviteToken={initialJoin.current.inviteToken}
+          stayInWeb={initialJoin.current.stayInWeb}
           notice={notice}
+          onHostCreated={handleHostCreated}
+          onMemberJoined={handleMemberJoined}
           onOpenTrust={() => setTrustOpen(true)}
-          onAuthenticated={(token, dev) => {
-            setNotice('');
-            setSessionToken(token);
-            setSelfInfo(dev);
-            setMode(dev.role === 'camera' ? 'camera' : dev.role === 'caller' ? 'call' : 'wall');
-          }}
         />
         {trustOpen && (
-          <TrustSetupModal caFingerprint={hostInfo?.caFingerprint} onClose={() => setTrustOpen(false)} />
+          <TrustSetupModal
+            caFingerprint={config.caFingerprint}
+            onClose={() => setTrustOpen(false)}
+          />
         )}
       </>
     );
   }
 
   const isHost = selfInfo.role === 'host' && Boolean(hostToken);
-  const pendingCount = hostDevices.filter((d) => d.status === 'pending').length;
+  const pendingCount = participants.filter((p) => p.status === 'pending').length;
 
   return (
     <div className="app-shell">
@@ -272,125 +336,93 @@ export function App() {
             <span className="brand-dot" />
             <span>Hearth</span>
           </div>
-          <span className="badge badge-green">AES-256-GCM E2EE</span>
-          <span className="badge badge-cyan">{selfInfo.role.toUpperCase()}</span>
+          <span className="topbar-title">{meeting.title}</span>
         </div>
 
-        {selfInfo.role !== 'camera' && (
-          <div className="mode-tabs">
-            <button
-              className={`mode-tab ${mode === 'wall' ? 'active' : ''}`}
-              onClick={() => {
-                setMode('wall');
-                signalingRef.current?.sendStatusUpdate({ mode: 'wall' });
-              }}
-            >
-              TV Wall
-            </button>
-            <button
-              className={`mode-tab ${mode === 'call' ? 'active' : ''}`}
-              onClick={() => {
-                setMode('call');
-                signalingRef.current?.sendStatusUpdate({ mode: 'call' });
-              }}
-            >
-              Video Call
-            </button>
-            <button
-              className={`mode-tab ${mode === 'camera' ? 'active' : ''}`}
-              onClick={() => {
-                setMode('camera');
-                signalingRef.current?.sendStatusUpdate({ mode: 'camera' });
-              }}
-            >
-              Camera Mirror
-            </button>
-          </div>
-        )}
-
         <div className="topbar-group">
-          {isHost && (
+          <span className="badge badge-green">
+            {config.strictE2EE ? 'AES-256-GCM E2EE' : 'E2EE Optional'}
+          </span>
+          <span className="badge badge-cyan">
+            {peers.length + 1} {peers.length + 1 === 1 ? 'participant' : 'participants'}
+          </span>
+          {config.tlsEnabled && config.caFingerprint && (
             <button
-              className="btn-primary"
-              data-testid="open-admin-btn"
-              onClick={() => {
-                void refreshHostDevices();
-                setAdminOpen(true);
-              }}
+              type="button"
+              className="btn-ghost"
+              onClick={() => setTrustOpen(true)}
+              style={{ fontSize: '0.78rem', padding: '5px 10px' }}
             >
-              Pair / Host{pendingCount > 0 ? ` (${pendingCount})` : ''}
+              TLS
             </button>
           )}
-          <button
-            className="btn-ghost"
-            onClick={() => {
-              void fetch('/api/auth/logout', {
-                method: 'POST',
-                headers: { Authorization: `Bearer ${sessionToken}` },
-              }).catch(() => {});
-              teardownSession();
-            }}
-          >
-            Exit
-          </button>
         </div>
       </header>
 
       <main className="main-area">
-        {mode === 'wall' && selfInfo.role !== 'camera' && (
-          <WallView
-            peers={peers}
-            isHost={isHost}
-            onOpenAdmin={() => {
-              void refreshHostDevices();
-              setAdminOpen(true);
-            }}
-            onToggleIntercom={(peerId: string, active: boolean) => {
-              void peerMgrRef.current?.setIntercom(peerId, active);
-            }}
-          />
-        )}
-
-        {mode === 'call' && selfInfo.role !== 'camera' && (
-          <CallView
-            peers={peers}
-            localStream={localStream}
-            quality={quality}
-            codec={codec}
-            onLocalStreamChange={setLocalStream}
-            onQualityChange={setQuality}
-            onCodecChange={setCodec}
-          />
-        )}
-
-        {(mode === 'camera' || selfInfo.role === 'camera') && (
-          <CameraNodeView
-            self={selfInfo}
-            peers={peers}
-            localStream={localStream}
-            quality={quality}
-            onLocalStreamChange={setLocalStream}
-            onQualityChange={setQuality}
-            onDisconnect={() => teardownSession()}
-          />
-        )}
+        <CallRoom
+          selfInfo={selfInfo}
+          meeting={meeting}
+          peers={peers}
+          isHost={isHost}
+          pendingCount={pendingCount}
+          quality={quality}
+          codec={codec}
+          onQualityChange={setQuality}
+          onCodecChange={setCodec}
+          onVideoTrackChange={handleVideoTrackChange}
+          onAudioTrackChange={handleAudioTrackChange}
+          onOpenControls={() => {
+            if (isHost) void refreshParticipants();
+            setControlsOpen(true);
+          }}
+          onLeave={() => {
+            if (isHost && meeting && hostToken) {
+              void fetch(apiUrl(`api/meetings/${encodeURIComponent(meeting.id)}/end`), {
+                method: 'POST',
+                headers: { 'X-Host-Token': hostToken },
+                keepalive: true,
+              }).catch(() => {});
+            }
+            void fetch(apiUrl('api/auth/logout'), {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${sessionToken}` },
+              keepalive: true,
+            }).catch(() => {});
+            teardownSession(isHost && meeting && hostToken ? 'Meeting ended.' : undefined);
+          }}
+        />
       </main>
 
-      {adminOpen && isHost && (
-        <HostAdminDrawer
+      {controlsOpen && (
+        <HostControlsDrawer
+          isHost={isHost}
           hostToken={hostToken}
-          hostInfo={hostInfo}
-          devices={hostDevices}
-          onRefreshDevices={refreshHostDevices}
-          onPanicComplete={() => {
-            setPeers([]);
+          meeting={meeting}
+          inviteToken={inviteToken}
+          joinUrl={joinUrl}
+          publicBaseUrl={config.publicUrl}
+          participants={participants}
+          livePeers={peers.map((p) => p.peer)}
+          selfInfo={selfInfo}
+          onRefreshParticipants={refreshParticipants}
+          onMeetingUpdated={(nextMeeting, nextToken, nextUrl) => {
+            setMeeting(nextMeeting);
+            setInviteToken(nextToken);
+            setJoinUrl(nextUrl);
           }}
-          onClose={() => setAdminOpen(false)}
+          onMeetingEnded={() => {
+            teardownSession('Meeting ended for everyone.');
+          }}
+          onClose={() => setControlsOpen(false)}
         />
       )}
 
       {trustOpen && (
-        <TrustSetupModal caFingerprint={hostInfo?.caFingerprint} onClose={() => setTrustOpen(false)} />
+        <TrustSetupModal
+          caFingerprint={config.caFingerprint}
+          onClose={() => setTrustOpen(false)}
+        />
       )}
     </div>
   );
